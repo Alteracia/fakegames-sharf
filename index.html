@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#c5c8ca">
+  <title>Sharf · Wind study</title>
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #c5c8ca }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; outline: none }
+    canvas:active { cursor: grabbing }
+  </style>
+</head>
+<body>
+  <canvas aria-label="Wind simulation. Drag to orbit and aim the wind. Hold Space to build wind, release to let it fade." tabindex="0"></canvas>
+  <script type="importmap">{"imports":{"three":"./three.module.js","three/addons/":"./addons/"}}</script>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
