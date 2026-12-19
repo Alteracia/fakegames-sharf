@@ -1,0 +1,213 @@
+"""Build local motion tracks from Ohio State ACCAD Male 1 BVH recordings."""
+from pathlib import Path
+import json
+import argparse
+import hashlib
+import struct
+import zipfile
+
+import numpy as np
+from scipy.spatial.transform import Rotation as R
+from scipy.ndimage import gaussian_filter1d
+
+BASE = Path(__file__).resolve().parents[1]
+ARCHIVE = BASE / '.work/Male1_bvh.zip'
+MODEL = BASE.parent / 'boy-updated/boy character 3d model.glb'
+
+
+def load_bvh(key):
+    with zipfile.ZipFile(ARCHIVE) as z:
+        name = next(n for n in z.namelist() if f'_{key}_' in n)
+        header, data = z.read(name).decode().replace('\r', '').split('MOTION')
+    assert header.count('ROOT') == 1
+    _, period, samples = data.strip().split('\n', 2)
+    dt = float(period.split(':')[1])
+    rows = np.array([np.fromstring(line, sep=' ') for line in samples.splitlines() if line.strip()])
+    pos, rot, parents = {}, {}, []
+    offset = 0
+    for line in header.splitlines():
+        words = line.split()
+        if not words:
+            continue
+        if words[0] in ('ROOT', 'JOINT', 'End'):
+            joint = words[1] if words[0] != 'End' else parents[-1] + '_End'
+        if words[0] == '{':
+            parents.append(joint)
+        elif words[0] == '}':
+            parents.pop()
+        elif words[0] == 'OFFSET':
+            delta = np.array(words[1:], float)
+            if len(parents)>1:
+                parent = parents[-2]
+                pos[joint] = pos[parent] + rot[parent].apply(delta)
+        elif words[0] == 'CHANNELS':
+            if words[1] == '6':
+                pos[joint] = rows[:, :3]
+                offset += 3
+            order = ''.join(w[0] for w in words[-3:])
+            local = R.from_euler(order, rows[:, offset:offset+3], degrees=True)
+            rot[joint] = rot[parents[-2]] * local if len(parents)>1 else local
+            offset += 3
+    assert offset == rows.shape[1]
+    return pos, rot, dt, name
+
+
+def target():
+    data = MODEL.read_bytes()
+    nodes = json.loads(data[20:20+struct.unpack_from('<I', data, 12)[0]])['nodes']
+    pos, rot, parents = {}, {}, {}
+    def visit(i, parent):
+        node = nodes[i]
+        key = node['name'].split(':')[-1]
+        q = R.from_quat(node.get('rotation', [0,0,0,1]))
+        local = np.array(node.get('translation', [0,0,0]))
+        if parent:
+            q = rot[parent] * q
+            local = pos[parent] + rot[parent].apply(local)
+        pos[key], rot[key], parents[key] = local, q, parent
+        for child in node.get('children', []):
+            visit(child, key)
+    visit(next(i for i,n in enumerate(nodes) if n['name'].endswith(':Hips')),None)
+    return pos, rot, parents
+
+
+def unit(v):
+    return v / np.maximum(1e-8, np.linalg.norm(v, axis=-1, keepdims=True))
+
+
+def body(side, up):
+    x = unit(side)
+    z = unit(np.cross(x, up))
+    return R.from_matrix(np.stack([x, np.cross(z, x), z], axis=-1))
+
+
+def swing(v, w):
+    v, w = unit(v), unit(w)
+    return R.from_quat(np.column_stack([np.cross(v, w), 1 + np.sum(v*w, axis=-1)]))
+
+
+def yaw(v):
+    return np.unwrap(np.arctan2(-v[:,2], v[:,0]))
+
+
+# Inclusive source samples, with the two gait cycles starting on the left heel.
+# Interior frame marks are opposite heel strikes. Contact windows were inspected
+# in the source space, before removing forward travel.
+TAKES = {
+    'walk': ('B3', [81, 97, 114], 'forward'),
+    'idle': ('A1', [3, 144], 'stationary'),
+    'run': ('C03', [19, 29, 39], 'forward'),
+    'start': ('B1', [79, 97, 118], 'forward'),
+    'stop': ('B2', [126, 145, 169], 'forward'),
+    'launch': ('C01', [30, 50, 65], 'forward'),
+    'brake': ('C02', [45, 64, 82], 'forward'),
+    'speedUp': ('C05', [20, 37, 48], 'forward'),
+    'slowDown': ('C04', [27, 37, 47], 'forward'),
+    'turnL': ('B9', [128, 147, 162], 'turn'),
+    'turnR': ('B12', [128, 147, 166], 'turn'),
+    'catchL': ('C24', [29, 44, 54], 'stationary'),
+    'catchR': ('C25', [29, 44, 57], 'stationary')
+}
+
+
+def prepare(label, target_pose):
+    key, marks, mode = TAKES[label]
+    source, _, dt, file = load_bvh(key)
+    bind, basis, parent = target_pose
+    a, b = marks[0], marks[-1]
+    root = source['Hips']
+    travel = root[b] - root[a]
+    distance = np.linalg.norm(travel[::2])
+    leg = sum(np.linalg.norm(bind[n]-bind[parent[n]]) for n in ('LeftLeg','LeftFoot'))
+    scale = leg / sum(np.linalg.norm(source[n][0]-source[parent[n]][0]) for n in ('LeftLeg','LeftFoot'))
+    n = 96 if label=='idle' else 48
+    phase = np.linspace(0, 1, n+1)
+    times = np.interp(phase, np.linspace(0,1,len(marks)), marks)
+    sample = lambda x: np.stack([np.interp(times,np.arange(len(y)),y) for y in x.T], axis=1)
+    heading = yaw(source['LeftUpLeg'] - source['RightUpLeg'])
+    if mode=='turn':
+        face = np.interp(times, np.arange(len(heading)), gaussian_filter1d(heading, 8))
+    elif mode=='forward':
+        face = np.full(n+1, np.arctan2(travel[0],travel[2]))
+    else:
+        face = np.full(n+1, np.mean(heading[a:b]))
+    world = R.from_euler('y', -face[:,None])
+    p = {k: world.apply(sample(v-root)) for k,v in source.items()}
+    # Keep sway and bounce. Detrend the varying floor height in the capture.
+    hip = world.apply(sample(root)-root[a]-phase[:,None]*travel)*scale
+    hip[:,1] = (sample(root)[:,1] - np.mean(root[a:b,1]))*scale
+    hip[:,[0,2]] -= hip[:,[0,2]].mean(axis=0)
+    if mode != 'forward' or label not in ('walk','run'):
+        hip[:,[0,2]] *= 0.12
+    hip[:,2] *= 0.52
+    side = p['LeftUpLeg'] - p['RightUpLeg']
+    up = np.broadcast_to([0,1,0],side.shape)
+    hips = body(side, up)
+    chest = body(p['LeftArm']-p['RightArm'], p['Neck'])
+    # Remove the actor's small yaw bias when walking a straight line.
+    if label in ('walk','run','idle'):
+        align = R.from_euler('y', -0.5*(np.mean(yaw(side))+np.mean(yaw(p['LeftArm']-p['RightArm']))))
+        hips, chest = align*hips, align*chest
+        p = {k:align.apply(v) for k,v in p.items()}
+    rotations = {'Hips':hips, 'Spine2':chest}
+    for joint,weight in [('Spine',.36),('Spine1',.7)]:
+        rotations[joint] = hips * R.from_rotvec((hips.inv()*chest).as_rotvec()*weight)
+    head = swing(np.array([0,1,.17]),p['Head_End']-p['Neck'])
+    rotations['Neck'] = R.from_rotvec(chest.as_rotvec()*.45 + head.as_rotvec()*.42)
+    rotations['Head'] = R.from_rotvec(chest.as_rotvec()*.14 + head.as_rotvec()*.6)
+    for s,sign in [('Left',1),('Right',-1)]:
+        rotations[s+'Shoulder'] = chest
+        for joint,end in [('UpLeg','Leg'),('Leg','Foot'),('Arm','ForeArm'),('ForeArm','Hand')]:
+            j,k = s+joint,s+end
+            vec = unit(p[k]-p[j])
+            if joint in ('Arm','ForeArm'):
+                # The boy has narrower shoulder joints and a bulky jacket.
+                vec[:,0] += sign*(.30 if joint=='Arm' else .095)
+            else:
+                vec[:,0] = vec[:,0]*.63 + sign*.024
+            rotations[j] = swing(bind[k]-bind[j], vec)
+        rotations[s+'Hand'] = rotations[s+'ForeArm']
+        toe = unit(p[s+'ToeBase']-p[s+'Foot'])
+        pitch = -np.arcsin(toe[:,1]) - .455
+        turn = np.clip(np.arctan2(toe[:,0],np.maximum(.35,toe[:,2])), -.44,.44)
+        rotations[s+'Foot'] = R.from_euler('YX',np.stack([turn*.63,pitch],axis=-1))
+    local = {}
+    for joint,offset in rotations.items():
+        q = offset * basis[joint]
+        if parent[joint]:
+            j = parent[joint]
+            q = (rotations[j]*basis[j]).inv()*q
+        seq = q.as_quat()
+        for i in range(1,len(seq)):
+            if seq[i-1] @ seq[i] < 0:
+                seq[i] *= -1
+        local[joint] = seq
+    if label in ('walk','run','idle'):
+        # Spread tiny loop closure errors over the seam without changing cadence.
+        blend = np.minimum(1,phase*6)**2 * (3-2*np.minimum(1,phase*6))
+        for seq in [hip,*local.values()]:
+            seq += (1-blend[:,None])*(seq[-1]-seq[0])*.5
+            seq += (1-blend[::-1,None])*(seq[0]-seq[-1])
+            seq[-1] = seq[0]
+    frames = np.concatenate([hip,*[unit(q) for q in local.values()]],axis=1)
+    return list(local),dict(source=file,marks=marks,duration=round((b-a)*dt,5),
+                            distance=round(distance*scale,5),frames=frames.round(6).tolist())
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--walk-only',action='store_true')
+    args = parser.parse_args()
+    if hashlib.sha256(ARCHIVE.read_bytes()).hexdigest() != '1cd26aeac2ee7f20e3c0fe5082e633201bb136a714ae8f684a4f34c4421f4627':
+        raise ValueError('Unexpected ACCAD archive. Verify source and frame ranges.')
+    target_pose = target()
+    bank = {'clips':{}}
+    for label in TAKES:
+        joints,clip = prepare(label,target_pose)
+        assert bank.setdefault('joints',joints) == joints
+        bank['clips'][label] = clip
+        print(label,clip['source'],clip['duration'],clip['distance'])
+        if args.walk_only:
+            break
+    output = BASE / ('.work/walk.json' if args.walk_only else 'motion/accad.json')
+    output.write_text(json.dumps(bank,separators=(',',':'),allow_nan=False))
