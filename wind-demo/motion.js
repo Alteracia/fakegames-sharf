@@ -56,6 +56,20 @@ export class Motion {
         Math.abs(side) * s.recovery * 0.46 * Math.sin(u * Math.PI)
       );
     }
+    return this.apply();
+  }
+
+  rise(t) {
+    const up = clamp(t / 0.62, 0, 1);
+    const stand = clamp((t - 0.59) / 0.41, 0, 1);
+    this.layer('pushUp', up, 1);
+    const push = this.translation.clone();
+    this.layer('standUp', stand, smoothstep(t, 0.59, 0.68));
+    if (stand) this.translation.addScaledVector(push, smoothstep(t, 0.59, 0.68));
+    return this.apply();
+  }
+
+  apply() {
     this.joints.forEach((j, i) => j.quaternion.copy(this.rotations[i]));
     return this.translation;
   }

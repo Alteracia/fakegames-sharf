@@ -1,4 +1,5 @@
 import { Vector3, MathUtils } from 'three';
+import { airflow, gustSpeed, checkBalance } from './forces.js';
 
 export const STEP = 1 / 60;
 export const HEIGHT = 1.62;
@@ -7,8 +8,8 @@ export const vector = (x = 0, z = 0) => new Vector3(x, 0, z);
 export const dir = (yaw) => vector(Math.sin(yaw), Math.cos(yaw));
 export const approach = (a, b, rate, dt) => lerp(a, b, 1 - Math.exp(-rate * dt));
 export const wrap = (x) => Math.atan2(Math.sin(x), Math.cos(x));
-const drag = (u) => u.multiplyScalar(0.0085 * u.length());
 const PI = Math.PI;
+const envelope = (t) => smoothstep(t, 0, 0.13) * (1 - smoothstep(t, 0.49, 1.65));
 
 export const scenarios = {
   traverse: { name: 'Ridge walk', length: 30 },
@@ -17,17 +18,19 @@ export const scenarios = {
   tailwind: { name: 'Tailwind stop', length: 14 },
   circle: { name: 'Changing course', length: 18 },
   calm: { name: 'Calm reference', length: 14 },
+  reflexes: { name: 'Fall reflexes', length: 14 },
   manual: { name: 'Manual control', length: 0 },
 };
 
 // All paths describe commands rather than scripted world positions.
 export function script(name, t) {
   const cmd = { pace: 1, yaw: 0, speed: 0, angle: 0, burst: 0, burstAngle: 0 };
-  const pulse = (time, angle, strength = 24) => {
+  const pulse = (time, angle) => {
     const u = t - time;
-    if (u >= 0 && u < 1.6) {
-      cmd.burst = strength * smoothstep(u, 0, 0.135) * (1 - smoothstep(u, 0.45, 1.6));
+    if (u >= 0 && u < 1.65) {
+      cmd.burst = envelope(u);
       cmd.burstAngle = angle;
+      cmd.pulse = time;
     }
   };
   switch (name) {
@@ -36,29 +39,29 @@ export function script(name, t) {
       cmd.angle = 18 + 54 * Math.sin(t * 0.42);
       cmd.pace = t < 6 ? 1 : t < 12 ? 2 : t < 17 ? 1 : t < 20 ? 0 : t < 24 ? 1 : t < 28 ? 2 : 1;
       cmd.yaw = 0.7 * Math.sin(t * 0.43);
-      pulse(7, 84, 21);
-      pulse(18, -91, 25);
-      pulse(25, 145, 22);
+      pulse(7, 84);
+      pulse(18, -91);
+      pulse(25, 145);
       break;
     case 'headwind':
       cmd.pace = t < 1 ? 0 : t < 3 ? 1 : t < 14 ? 2 : t < 16 ? 1 : 0;
       cmd.speed = 21 * smoothstep(t, 3, 8) * (1 - smoothstep(t, 10, 14));
-      pulse(8.5, 0, 9);
+      pulse(8.5, 0);
       break;
     case 'crosswind':
       cmd.speed = 5;
       cmd.angle = 90;
       cmd.pace = t < 1 ? 0 : t < 8 ? 1 : t < 13 ? 2 : 0;
       pulse(3, 90);
-      pulse(4.05, -90, 28);
-      pulse(10, -90, 28);
+      pulse(4.05, -90);
+      pulse(10, -90);
       pulse(13.9, 90);
       break;
     case 'tailwind':
       cmd.angle = 180;
       cmd.speed = 16 * smoothstep(t, 1, 4) * (1 - smoothstep(t, 9, 13));
       cmd.pace = t < 2 ? 1 : t < 7 ? 2 : t < 9 ? 1 : 0;
-      pulse(8.5, 180, 11);
+      pulse(8.5, 180);
       break;
     case 'circle':
       cmd.speed = 14;
@@ -66,6 +69,14 @@ export function script(name, t) {
       break;
     case 'calm':
       cmd.pace = t < 1 ? 0 : t < 4 ? 1 : t < 9 ? 2 : t < 12 ? 1 : 0;
+      break;
+    case 'reflexes':
+      cmd.pace = t < 0.6 || t >= 6 ? 0 : 1;
+      cmd.speed =
+        t < 5 ? 4 * (1 - smoothstep(t, 4.55, 5)) : 14 * smoothstep(t, 5, 6.5) * (1 - smoothstep(t, 8, 11));
+      cmd.angle = t < 5 ? 0 : 180;
+      pulse(2.9, 0);
+      pulse(7.5, 180);
       break;
     default:
       cmd.pace = 0;
@@ -80,6 +91,10 @@ export class Simulation {
     this.position = vector();
     this.yaw = 0;
     this.gusts = [];
+    this.fall = null;
+    this.control = 1;
+    this.capture = this.reach = 0;
+    this.windForce = this.pressureHeight = 0;
     this.override = null;
     this.phase = 0;
     this.support = [true, true];
@@ -114,13 +129,50 @@ export class Simulation {
     this.prevPace = cmd.pace;
     if (cmd.speed) {
       this.wind.copy(dir((-cmd.angle * PI) / 180)).multiplyScalar(-cmd.speed);
-      this.load.copy(drag(this.wind.clone().sub(this.velocity)));
+      this.load.copy(airflow(this, this.wind).acceleration);
       this.lean.copy(this.load).multiplyScalar(-0.146 / (1 + 0.09 * this.load.length()));
     }
   }
 
   gust(angle = this.baseAngle) {
-    this.gusts.push({ angle, start: this.time });
+    this.gusts = [{ angle, start: this.time }];
+  }
+
+  knockDown(direction, omega) {
+    this.savedStep = null;
+    this.fall = {
+      direction: direction.clone(),
+      attempt: this.attempt,
+      contacts: [],
+      time: 0,
+      angle: 0,
+      omega,
+      impact: null,
+      rise: 0,
+      quiet: 0,
+    };
+    this.recovering = false;
+    this.catchDirection = null;
+    this.recoveryTime = 0;
+    this.running = false;
+  }
+
+  saveStep(side, direction) {
+    // The gust that caused the catch can still overcome boot traction, but
+    // don't count the same tipping impulse twice when locomotion resumes.
+    if (this.fall.attempt)
+      this.attempt = { ...this.fall.attempt, axis: direction.clone(), caught: true, slip: 0 };
+    this.savedStep = { side, time: this.time, margin: this.fall.saveMargin };
+    this.fall = null;
+    this.phase = side === 'Left' ? 0 : 0.5;
+    this.recovery = 0.85;
+    this.recovering = true;
+    this.steps = 0;
+    this.active = 0.68;
+    this.control = 0.31;
+    this.recoveryTime = 0;
+    this.catchDirection = direction.clone();
+    this.gait = 'Stumbling';
   }
 
   setWind(speed, angle) {
@@ -130,32 +182,54 @@ export class Simulation {
   }
 
   advance(manual, dt = STEP) {
+    this.dt = dt;
     this.time += dt;
+    if (this.savedStep && this.time - this.savedStep.time > 0.82) this.savedStep = null;
     this.idleTime += dt;
-    const cmd = this.mode === 'manual' ? manual : script(this.mode, this.time);
-    const base = this.override || cmd;
+    const cmd =
+      this.mode === 'manual' ? (manual ?? { pace: 0, yaw: this.yaw }) : script(this.mode, this.time);
+    const base =
+      this.override || (cmd.speed === undefined ? { speed: this.baseSpeed, angle: this.baseAngle } : cmd);
     this.baseAngle = base.angle;
     this.baseSpeed = base.speed;
     this.wind.copy(dir((-base.angle * PI) / 180)).multiplyScalar(-base.speed);
-    if (!this.override && cmd.burst)
-      this.wind.addScaledVector(dir((-cmd.burstAngle * PI) / 180), -cmd.burst);
+    const steady = airflow(this, this.wind);
     this.gusts = this.gusts.filter((g) => this.time - g.start < 1.65);
-    for (const g of this.gusts) {
-      const t = this.time - g.start;
-      const amp = clamp(26 - base.speed * 0.76, 9, 26);
-      this.wind.addScaledVector(
-        dir((-g.angle * PI) / 180),
-        -amp * smoothstep(t, 0, 0.13) * (1 - smoothstep(t, 0.49, 1.65))
-      );
+    const g = this.gusts[0];
+    const pulse = g ?? (!this.override && cmd.burst ? cmd.pulse : null);
+    this.burst = 0;
+    if (pulse) {
+      this.burst = gustSpeed(base.speed) * (g ? envelope(this.time - g.start) : cmd.burst);
+      this.wind.addScaledVector(dir((-(g?.angle ?? cmd.burstAngle) * PI) / 180), -this.burst);
     }
-    this.wind.clampLength(0, 30);
     this.windSpeed = this.wind.length();
     this.windTravel.addScaledVector(this.wind, dt);
-    const air = this.wind.clone().sub(this.velocity);
-    const pressure = drag(air.clone());
+    const flow = airflow(this, this.wind);
+    this.windForce = flow.force.length();
+    this.pressureHeight = flow.height;
+    checkBalance(this, pulse, flow, steady, dt);
+    if (this.fall) {
+      this.desired.copy(dir(cmd.yaw)).multiplyScalar(cmd.pace ? 1 : 0);
+      this.load.lerp(steady.acceleration, 1 - Math.exp(-5 * dt));
+      this.lean.copy(this.load).multiplyScalar(-0.146 / (1 + 0.09 * this.load.length()));
+      this.brace = clamp(this.load.length() * 0.19, 0, 1);
+      // The articulated solver advances after this step, in Rig.evaluate.
+      // Locomotion must not integrate a second copy of the root velocity.
+      this.fall.time += dt;
+      this.steering = 0;
+      this.support = [false, false];
+      this.active = this.run = this.recovery = this.imbalance = this.accel = this.turn = 0;
+      this.phase = this.hz = 0;
+      this.stance = 0.59;
+      this.transition = null;
+      this.prevPace = 0;
+      this.balance.setScalar(0);
+      this.sway.setScalar(0);
+      return;
+    }
     // Still-air gait already includes the work of moving through stationary air.
-    const delta = pressure.clone().sub(drag(this.velocity.clone().negate()));
-    const windLoad = pressure.multiplyScalar(smoothstep(this.windSpeed, 0, 3));
+    const delta = flow.acceleration.clone().sub(airflow(this, vector()).acceleration);
+    const windLoad = flow.acceleration.multiplyScalar(smoothstep(this.windSpeed, 0, 3));
     const disturbance = windLoad.clone().sub(this.load);
     this.load.lerp(windLoad, 1 - Math.exp(-3.9 * dt));
     // Damped displacement relative to unperturbed movement, in world metres.
@@ -183,7 +257,9 @@ export class Simulation {
     }
     this.recovery = approach(this.recovery, this.recovering ? 1 : 0, this.recovering ? 13 : 4.7, dt);
     this.imbalance = clamp(excess / limit, 0, 1);
-    this.steering = 1 - 0.75 * this.recovery * (0.55 + 0.45 * this.imbalance);
+    this.control = Math.min(1, this.control + dt / 0.6);
+    this.steering =
+      smoothstep(this.control, 0, 1) * (1 - 0.75 * this.recovery * (0.55 + 0.45 * this.imbalance));
     // Rotate toward intention. Wind can change velocity without hijacking yaw.
     const requested = cmd.pace > 0;
     this.desired.copy(dir(cmd.yaw)).multiplyScalar(requested ? 1 : 0);
@@ -196,14 +272,18 @@ export class Simulation {
     const basePace = [0, 1.08, 3.48][cmd.pace];
     const aligned = clamp(0.24 + 0.76 * Math.cos(error), 0.12, 1);
     const opposing = Math.max(0, -delta.dot(this.forward));
-    const targetSpeed = ((basePace * aligned) / (1 + 0.17 * opposing)) * (1 - 0.59 * this.recovery);
+    const targetSpeed =
+      ((basePace * aligned) / (1 + 0.17 * opposing)) *
+      (1 - 0.59 * this.recovery) *
+      smoothstep(this.control, 0, 1);
     const wish = this.forward.clone().multiplyScalar(targetSpeed);
     if (this.catchDirection) wish.addScaledVector(this.catchDirection, 0.4 * this.recovery);
     const previous = this.velocity.clone();
     const drive = wish.sub(this.velocity).multiplyScalar(requested ? 5.4 : 7.8);
     // Sustained foot pressure can oppose steady drag at rest. Response lags gusts.
-    drive.addScaledVector(this.load, requested ? -0.67 : -1);
-    drive.clampLength(0, (requested ? 7 : 9) * this.steering);
+    drive.addScaledVector(this.load, requested ? -1 + 0.33 * this.control : -1);
+    // Passive bracing is available before voluntary steering fully returns.
+    drive.clampLength(0, (requested ? 7 : 9) * Math.max(this.steering, 1 - this.control));
     // Running has a shorter contact window. Deliver the stride's ground
     // impulse during that window, leaving flight free of steering forces.
     const duty = clamp(2 * (this.stance ?? 0.59), 0.47, 1);
@@ -245,12 +325,12 @@ export class Simulation {
             ? 'launch'
             : 'start'
           : cmd.pace === 0
-          ? this.prevPace === 2
-            ? 'brake'
-            : 'stop'
-          : cmd.pace === 2
-          ? 'speedUp'
-          : 'slowDown';
+            ? this.prevPace === 2
+              ? 'brake'
+              : 'stop'
+            : cmd.pace === 2
+              ? 'speedUp'
+              : 'slowDown';
       this.transition = { key, age: 0 };
       if (!this.prevPace && this.active < 0.2) this.phase = 0.58;
       this.prevPace = cmd.pace;
@@ -277,15 +357,15 @@ export class Simulation {
     this.gait = this.recovering
       ? 'Stumbling'
       : this.recovery > 0.11
-      ? 'Recovering'
-      : this.active < 0.1
-      ? this.brace > 0.3
-        ? 'Bracing'
-        : 'Standing'
-      : Math.abs(this.turn) > 2.6
-      ? 'Turning'
-      : this.running
-      ? 'Running'
-      : 'Walking';
+        ? 'Recovering'
+        : this.active < 0.1
+          ? this.brace > 0.3
+            ? 'Bracing'
+            : 'Standing'
+          : Math.abs(this.turn) > 2.6
+            ? 'Turning'
+            : this.running
+              ? 'Running'
+              : 'Walking';
   }
 }

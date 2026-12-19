@@ -7,11 +7,10 @@ const routes = new Map([
   ['/boy.glb', '../boy-updated/boy character 3d model.glb'],
   ['/three.module.js', '../node_modules/three/build/three.module.js'],
   ['/three.core.js', '../node_modules/three/build/three.core.js'],
+  ['/addons/libs/ammo.wasm.js', '../node_modules/three/examples/jsm/libs/ammo.wasm.js'],
+  ['/addons/libs/ammo.wasm.wasm', '../node_modules/three/examples/jsm/libs/ammo.wasm.wasm'],
   ['/addons/loaders/GLTFLoader.js', '../node_modules/three/examples/jsm/loaders/GLTFLoader.js'],
-  [
-    '/addons/utils/BufferGeometryUtils.js',
-    '../node_modules/three/examples/jsm/utils/BufferGeometryUtils.js',
-  ],
+  ['/addons/utils/BufferGeometryUtils.js', '../node_modules/three/examples/jsm/utils/BufferGeometryUtils.js'],
 ]);
 for (const name of [
   'index.html',
@@ -20,6 +19,10 @@ for (const name of [
   'rig.js',
   'motion.js',
   'simulation.js',
+  'forces.js',
+  'ground.js',
+  'ragdoll.js',
+  'reflexes.js',
   'world.js',
   'motion/accad.json',
   'README.md',
@@ -28,6 +31,7 @@ for (const name of [
   routes.set('/' + name, name);
 const types = {
   '.glb': 'model/gltf-binary',
+  '.wasm': 'application/wasm',
   '.html': 'text/html',
   '.js': 'text/javascript',
   '.json': 'application/json',

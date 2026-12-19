@@ -1,5 +1,6 @@
 import { Vector3, Quaternion, Group, Euler } from 'three';
 import { Motion } from './motion.js';
+import { GroundMotion } from './ground.js';
 import { HEIGHT as H, clamp, lerp, dir, smoothstep, vector, wrap } from './simulation.js';
 
 const X = new Vector3(1, 0, 0),
@@ -62,6 +63,8 @@ class Foot {
     this.lastPhase = null;
     this.releasePhase = null;
     this.planted = false;
+    this.lift = 0;
+    this.arrival = 0;
     this.goal = vector();
     this.orientation = this.rest.clone();
     this.landing = vector();
@@ -142,6 +145,8 @@ class Foot {
     const yaw = rotation(Y, footYaw);
     this.goal.add(roll(angle).applyQuaternion(yaw));
     this.goal.y += lift;
+    this.lift = lift;
+    this.arrival = arrival;
     this.orientation.copy(yaw).multiply(rotation(X, angle)).multiply(this.rest);
     this.pitch = angle;
     this.footYaw = footYaw;
@@ -150,7 +155,7 @@ class Foot {
 }
 
 export class Rig {
-  constructor(model, bank) {
+  constructor(model, bank, physics) {
     this.group = new Group();
     this.group.add(model);
     model.scale.setScalar(H);
@@ -169,6 +174,7 @@ export class Rig {
     this.animated = [this.group, ...this.motion.joints];
     this.previous = this.capture();
     this.current = this.capture();
+    this.ground = new GroundMotion(this, physics);
     this.initial = true;
   }
 
@@ -177,16 +183,62 @@ export class Rig {
   }
 
   reset() {
+    this.ground.reset();
     this.initial = true;
     for (const f of this.feet) f.clear();
   }
 
   evaluate(s) {
-    const b = this.bones;
+    if (s.fall && this.ground.last !== s.fall) this.ground.begin(s);
     this.group.position.copy(s.position);
     // Interpolating a quaternion can express the same yaw as a different
     // Euler triple past 90 degrees. Rebuild the entire heading each tick.
     this.group.quaternion.setFromAxisAngle(Y, s.yaw);
+    if (s.fall) this.ground.evaluate(s);
+    else this.upright(s);
+    this.measure(s);
+    if (s.fall) {
+      // Follow the centre of the moving torso rather than a rotating up axis.
+      // Filtering here keeps the camera independent of render frequency.
+      const down = 1 - smoothstep(s.body.com.y, 0.18, 0.83);
+      s.fall.framing = lerp(s.fall.framing ?? 0, down, 1 - Math.exp(-11 * s.dt));
+    }
+    const tmp = this.previous;
+    this.previous = this.current;
+    this.current = tmp;
+    this.animated.forEach((j, i) => {
+      this.current[i].p.copy(j.position);
+      this.current[i].q.copy(j.quaternion);
+      if (this.initial) {
+        this.previous[i].p.copy(j.position);
+        this.previous[i].q.copy(j.quaternion);
+      }
+    });
+    this.initial = false;
+  }
+
+  // Feed the previous solved pose to the next physics step, never a render interpolation.
+  measure(s) {
+    const b = this.bones;
+    const hips = point(b.Hips);
+    const chest = point(b.Spine2);
+    const elbows = point(b.LeftForeArm).lerp(point(b.RightForeArm), 0.5);
+    const knees = point(b.LeftLeg).lerp(point(b.RightLeg), 0.5);
+    s.body = {
+      com: hips.clone().lerp(chest, 0.4).lerp(knees, 0.16),
+      heights: [point(b.Head).y + 0.075, lerp(hips.y, chest.y, 0.67), elbows.y, knees.y],
+      spread: clamp(point(b.LeftForeArm).distanceTo(point(b.RightForeArm)) / 0.42, 0.78, 1.35),
+      feet: this.feet.map((f) => ({
+        center: f.goal.clone().addScaledVector(dir(f.footYaw ?? s.yaw), 0.048),
+        direction: dir(f.footYaw ?? s.yaw),
+        lift: f.lift,
+        arrival: f.arrival,
+      })),
+    };
+  }
+
+  upright(s) {
+    const b = this.bones;
     const shift = this.motion.sample(s);
     const hip = b.Hips;
     hip.position.copy(shift);
@@ -239,6 +291,7 @@ export class Rig {
     }
 
     // Lower the pelvis when a planted leg would otherwise overextend.
+    this.ground.blendCatch(s);
     this.group.updateMatrixWorld(true);
     let lower = 0;
     for (const f of this.feet) {
@@ -251,18 +304,6 @@ export class Rig {
     this.group.updateMatrixWorld(true);
     for (const f of this.feet) solve(f, s.forward, s.left);
     this.group.updateMatrixWorld(true);
-    const tmp = this.previous;
-    this.previous = this.current;
-    this.current = tmp;
-    this.animated.forEach((j, i) => {
-      this.current[i].p.copy(j.position);
-      this.current[i].q.copy(j.quaternion);
-      if (this.initial) {
-        this.previous[i].p.copy(j.position);
-        this.previous[i].q.copy(j.quaternion);
-      }
-    });
-    this.initial = false;
   }
 
   interpolate(alpha) {

@@ -6,6 +6,7 @@
     <title>Windborne · Motion study</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="style.css" />
+    <script src="/addons/libs/ammo.wasm.js"></script>
     <script type="importmap">
       { "imports": { "three": "/three.module.js", "three/addons/": "/addons/" } }
     </script>
@@ -104,6 +105,7 @@
           aria-label="Wind speed in metres per second"
         />
         <div class="row rangeEnds"><span>0</span><span>25</span></div>
+        <div class="row gustReadout"><span id="gustLabel">Gust adds</span><span id="gustSpeed"></span></div>
         <button id="gust"><i data-icon="gust"></i>Trigger gust <kbd>G</kbd></button>
         <button id="restore" hidden>Resume scenario wind</button>
       </div>
@@ -188,8 +190,12 @@
         <dd>I · H</dd>
       </dl>
       <p>
-        In the inspector, circles mark planted boots and crosses show planned landings. Save a trace to
-        inspect the last 30 seconds of motion.
+        Gusts add 26 m/s plus the steady speed. Try Fall reflexes at quarter speed. Watch the boy catch
+        himself with a step at 3 seconds, then reach for the ground after the gust at 7.5 seconds.
+      </p>
+      <p>
+        In the inspector, circles mark planted boots and crosses show planned landings. During a fall,
+        gold dots show body parts touching the ground. Save a trace to inspect the last 30 seconds of motion.
       </p>
       <small
         >Motion adapted from the

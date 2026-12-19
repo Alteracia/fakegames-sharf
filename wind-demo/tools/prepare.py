@@ -106,7 +106,9 @@ TAKES = {
     'turnL': ('B9', [128, 147, 162], 'turn'),
     'turnR': ('B12', [128, 147, 166], 'turn'),
     'catchL': ('C24', [29, 44, 54], 'stationary'),
-    'catchR': ('C25', [29, 44, 57], 'stationary')
+    'catchR': ('C25', [29, 44, 57], 'stationary'),
+    'pushUp': ('A10', [68, 148], 'ground'),
+    'standUp': ('A7', [103, 151], 'ground')
 }
 
 
@@ -125,7 +127,9 @@ def prepare(label, target_pose):
     times = np.interp(phase, np.linspace(0,1,len(marks)), marks)
     sample = lambda x: np.stack([np.interp(times,np.arange(len(y)),y) for y in x.T], axis=1)
     heading = yaw(source['LeftUpLeg'] - source['RightUpLeg'])
-    if mode=='turn':
+    if mode=='ground':
+        face = np.zeros(n+1)
+    elif mode=='turn':
         face = np.interp(times, np.arange(len(heading)), gaussian_filter1d(heading, 8))
     elif mode=='forward':
         face = np.full(n+1, np.arctan2(travel[0],travel[2]))
@@ -140,10 +144,17 @@ def prepare(label, target_pose):
     if mode != 'forward' or label not in ('walk','run'):
         hip[:,[0,2]] *= 0.12
     hip[:,2] *= 0.52
+    if mode=='ground':
+        # Preserve the actor's retreat as he draws his feet under his hips.
+        # Skin contact determines the vertical position after retargeting.
+        hip = (sample(root)-root[a])*scale
+        hip[:,1] = 0
     side = p['LeftUpLeg'] - p['RightUpLeg']
     up = np.broadcast_to([0,1,0],side.shape)
     hips = body(side, up)
     chest = body(p['LeftArm']-p['RightArm'], p['Neck'])
+    if mode=='ground':
+        hips = body(side, p['Neck']*0.72 + up*0.28*np.linalg.norm(p['Neck'],axis=1)[:,None])
     # Remove the actor's small yaw bias when walking a straight line.
     if label in ('walk','run','idle'):
         align = R.from_euler('y', -0.5*(np.mean(yaw(side))+np.mean(yaw(p['LeftArm']-p['RightArm']))))
@@ -155,6 +166,9 @@ def prepare(label, target_pose):
     head = swing(np.array([0,1,.17]),p['Head_End']-p['Neck'])
     rotations['Neck'] = R.from_rotvec(chest.as_rotvec()*.45 + head.as_rotvec()*.42)
     rotations['Head'] = R.from_rotvec(chest.as_rotvec()*.14 + head.as_rotvec()*.6)
+    if mode=='ground':
+        for key, weight in [('Neck', .65),('Head', .52)]:
+            rotations[key] = chest * R.from_rotvec((chest.inv()*head).as_rotvec()*weight)
     for s,sign in [('Left',1),('Right',-1)]:
         rotations[s+'Shoulder'] = chest
         for joint,end in [('UpLeg','Leg'),('Leg','Foot'),('Arm','ForeArm'),('ForeArm','Hand')]:
@@ -165,12 +179,22 @@ def prepare(label, target_pose):
                 vec[:,0] += sign*(.30 if joint=='Arm' else .095)
             else:
                 vec[:,0] = vec[:,0]*.63 + sign*.024
-            rotations[j] = swing(bind[k]-bind[j], vec)
+            if mode=='ground':
+                # Resolve arm twist relative to the chest as the shoulders pitch
+                # through horizontal. A world-space swing can flip at 180 degrees.
+                frame = chest if joint in ('Arm','ForeArm') else hips
+                rotations[j] = frame * swing(bind[k]-bind[j], frame.inv().apply(vec))
+            else:
+                rotations[j] = swing(bind[k]-bind[j], vec)
         rotations[s+'Hand'] = rotations[s+'ForeArm']
         toe = unit(p[s+'ToeBase']-p[s+'Foot'])
         pitch = -np.arcsin(toe[:,1]) - .455
         turn = np.clip(np.arctan2(toe[:,0],np.maximum(.35,toe[:,2])), -.44,.44)
         rotations[s+'Foot'] = R.from_euler('YX',np.stack([turn*.63,pitch],axis=-1))
+        if mode=='ground':
+            delta = np.arctan2(-toe[:,1],toe[:,2]) - .455
+            rotations[s+'Foot'] = R.from_euler('X',np.clip(delta,-.16,1.42)[:,None])
+            rotations[s+'Hand'] = R.from_euler('X', np.full((n+1,1),-1.28))
     local = {}
     for joint,offset in rotations.items():
         q = offset * basis[joint]

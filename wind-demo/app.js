@@ -3,6 +3,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { Simulation, STEP, scenarios, clamp, dir, vector, script } from './simulation.js';
 import { Rig } from './rig.js';
 import { createWorld } from './world.js';
+import { gustSpeed } from './forces.js';
 
 const $ = (id) => document.getElementById(id);
 const icons = {
@@ -70,9 +71,11 @@ function cycleSpeed() {
 function selectUI() {
   const item = scenarios[sim.mode],
     manual = sim.mode === 'manual';
+  const demos = Object.keys(scenarios).filter((key) => scenarios[key].length);
+  const number = (n) => String(n).padStart(2, '0');
   $('index').textContent = manual
     ? 'Free movement'
-    : 'Scenario ' + String(Object.keys(scenarios).indexOf(sim.mode) + 1).padStart(2, '0') + ' / 06';
+    : 'Scenario ' + number(demos.indexOf(sim.mode) + 1) + ' / ' + number(demos.length);
   $('title').textContent = item.name;
   $('time').max = item.length;
   $('time').parentElement.hidden = manual;
@@ -104,6 +107,10 @@ function takeControl() {
   }
   setPlay(true);
 }
+function reflexLabel() {
+  if (sim.savedStep) return sim.savedStep.side + ' catch';
+  return rig.ground.doll ? sim.fall.reflex : '';
+}
 function advance() {
   sim.advance(manualInput());
   rig.evaluate(sim);
@@ -117,10 +124,30 @@ function advance() {
     speed: sim.speed,
     airX: sim.wind.x,
     airZ: sim.wind.z,
+    steadySpeed: sim.baseSpeed,
+    gustSpeed: sim.burst,
+    dragNewtons: sim.windForce,
+    pressureHeight: sim.pressureHeight,
+    captureDistance: sim.capture,
+    stepReach: sim.reach,
+    fallAngle: sim.fall?.angle ?? 0,
+    reflex: reflexLabel(),
+    stepMargin: sim.fall?.saveMargin ?? sim.savedStep?.margin ?? '',
+    headTimeToFloor: sim.fall?.headTime ?? '',
+    firstBrace: sim.fall?.firstBrace ?? '',
+    braceTime: sim.fall?.braceTime ?? '',
+    coreContactTime: sim.fall?.coreTime ?? '',
+    headContactTime: sim.fall?.headContactTime ?? '',
+    contacts: sim.fall?.rise ? '' : (sim.fall?.contacts.join('|') ?? ''),
+    landing: sim.fall?.landing ?? '',
+    ragdollSpeed: rig.ground.doll ? sim.fall.rmsSpeed : 0,
+    rise: sim.fall?.rise ?? 0,
     left: sim.support[0],
     right: sim.support[1],
     phase: sim.phase,
-    clip: sim.transition?.key || (sim.run > 0.5 ? 'run' : sim.active > 0.1 ? 'walk' : 'idle'),
+    clip: sim.fall
+      ? (sim.fall.clip ?? 'ragdoll')
+      : sim.transition?.key || (sim.run > 0.5 ? 'run' : sim.active > 0.1 ? 'walk' : 'idle'),
     recovery: sim.recovery,
     steering: sim.steering,
   };
@@ -191,6 +218,9 @@ function updateUI() {
   $('dial').setAttribute('aria-valuenow', angle);
   const speed = sim.baseSpeed;
   $('speed').textContent = speed.toFixed(1);
+  $('gustLabel').textContent = sim.burst ? 'Wind now' : 'Gust adds';
+  $('gustSpeed').textContent =
+    (sim.burst ? sim.windSpeed.toFixed(1) : '+' + gustSpeed(speed).toFixed(1)) + ' m/s';
   $('strength').value = speed;
   $('strength').style.setProperty('--fill', speed * 4 + '%');
   $('restore').hidden = !sim.override || sim.mode === 'manual';
@@ -208,18 +238,34 @@ function updateUI() {
       from.length() < 0.05
         ? 'Still'
         : Math.abs(relative) < 0.5
-        ? 'Ahead'
-        : Math.abs(relative) > 179.5
-        ? 'Behind'
-        : Math.round(Math.abs(relative)) + '° ' + (relative > 0 ? 'left' : 'right');
+          ? 'Ahead'
+          : Math.abs(relative) > 179.5
+            ? 'Behind'
+            : Math.round(Math.abs(relative)) + '° ' + (relative > 0 ? 'left' : 'right');
     const fields = [
       ['State', sim.gait],
       ['Speed', sim.speed.toFixed(2) + ' m/s'],
       ['Wind', sim.windSpeed.toFixed(1) + ' m/s'],
+      ['Drag', Math.round(sim.windForce) + ' N'],
       ['Air from', bearing],
-      ['Support', ['Flight', 'Left', 'Right', 'Both'][Number(sim.support[0]) + 2 * Number(sim.support[1])]],
+      [
+        'Support',
+        sim.fall
+          ? sim.fall.rise
+            ? 'Ground'
+            : sim.fall.contacts.length === 1
+              ? '1 contact'
+              : sim.fall.contacts.length + ' contacts'
+          : ['Flight', 'Left', 'Right', 'Both'][Number(sim.support[0]) + 2 * Number(sim.support[1])],
+      ],
       ['Steering', Math.round(sim.steering * 100) + '%'],
-      ['Step phase', sim.phase.toFixed(2)],
+      reflexLabel() && sim.fall?.reflex !== 'Settling'
+        ? ['Reflex', reflexLabel()]
+        : sim.fall
+          ? sim.fall.landing
+            ? ['Landing', sim.fall.landing]
+            : ['Body speed', sim.fall.rmsSpeed.toFixed(2) + ' m/s']
+          : ['Step phase', sim.phase.toFixed(2)],
     ];
     $('values').innerHTML = fields
       .map(([k, v]) => '<div class="row"><span>' + k + '</span><b>' + v + '</b></div>')
@@ -438,6 +484,15 @@ function input() {
 function inspector() {
   const group = new T.Group();
   scene.add(group);
+  const joints = rig.ground.parts.map((part) => {
+    const marker = new T.Mesh(
+      new T.SphereGeometry(0.018, 10, 8),
+      new T.MeshBasicMaterial({ depthTest: false, transparent: true, opacity: 0.87 })
+    );
+    marker.renderOrder = 5;
+    group.add(marker);
+    return { marker, part };
+  });
   const arrows = [0xffffff, 0x66f4d0, 0xffda8b].map((color) => {
     const a = new T.ArrowHelper(dir(0), vector(), 1, color);
     group.add(a);
@@ -458,15 +513,27 @@ function inspector() {
   return () => {
     group.visible = debug && $('show').hidden;
     if (!group.visible) return;
+    for (const { marker, part } of joints) {
+      marker.visible = !!rig.ground.doll;
+      if (!marker.visible) continue;
+      const touching = sim.fall.contacts.includes(part.key);
+      part.bone.getWorldPosition(marker.position);
+      marker.material.color.setHex(touching ? 0xffda8b : 0x66f4d0);
+      marker.scale.setScalar(touching ? 1.35 : 0.85);
+    }
     [sim.desired, sim.velocity, sim.wind].forEach((v, i) => {
       const a = arrows[i];
       a.position.copy(sim.position);
-      a.position.y = i === 2 ? 1.77 : 0.05 + i * 0.02;
+      a.position.y = i === 2 ? (sim.fall ? Math.max(...sim.body.heights) + 0.38 : 1.77) : 0.05 + i * 0.02;
       a.visible = v.lengthSq() > 0.001;
       if (a.visible) {
         a.setDirection(v.clone().normalize());
         a.setLength(
-          i === 0 ? 0.73 : i === 1 ? 0.46 + v.length() * 0.31 : 0.5 + v.length() * 0.045,
+          i === 0
+            ? 0.73
+            : i === 1
+              ? Math.min(1.6, 0.46 + v.length() * 0.31)
+              : Math.min(1.7, 0.5 + v.length() * 0.045),
           0.1,
           0.07
         );
@@ -474,6 +541,10 @@ function inspector() {
     });
     rig.feet.forEach((f, i) => {
       const { ring, cross } = targets[i];
+      if (sim.fall || !f.anchor) {
+        ring.visible = cross.visible = false;
+        return;
+      }
       ring.visible = f.planted;
       ring.position.copy(f.anchor);
       ring.position.y = 0.019;
@@ -523,10 +594,14 @@ function frame(ms) {
   }
   if (changed) updateUI();
   const focus = rig.group.position.clone();
-  focus.y = 0.805;
-  const distance = dist * framing;
+  const fall = sim.fall;
+  const down = fall?.framing ?? 0;
+  focus.y = 0.805 - 0.32 * down;
+  // Keep the full length of a fallen character visible on a portrait screen.
+  const horizontalFit = 0.93 / cam.aspect;
+  const distance = dist * T.MathUtils.lerp(framing, Math.max(framing, horizontalFit), down);
   cam.position.copy(focus).addScaledVector(dir(camYaw), Math.cos(camPitch) * distance);
-  cam.position.y += Math.sin(camPitch) * distance;
+  cam.position.y += Math.sin(camPitch) * distance + 0.62 * down;
   cam.lookAt(focus);
   world(sim, rig, cam);
   inspect();
@@ -537,11 +612,12 @@ async function start() {
   render = new T.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
   render.shadowMap.enabled = true;
   render.shadowMap.type = T.PCFSoftShadowMap;
-  const [asset, bank] = await Promise.all([
+  const [asset, bank, physics] = await Promise.all([
     new GLTFLoader().loadAsync('boy.glb'),
     fetch('motion/accad.json').then((r) => r.json()),
+    window.Ammo({ locateFile: (name) => '/addons/libs/' + name }),
   ]);
-  rig = new Rig(asset.scene, bank);
+  rig = new Rig(asset.scene, bank, physics);
   scene.add(rig.group);
   world = createWorld(scene);
   inspect = inspector();
@@ -549,7 +625,8 @@ async function start() {
   resize();
   addEventListener('resize', resize);
   new ResizeObserver(frameCamera).observe($('windPanel'));
-  reset('traverse');
+  const scenario = new URLSearchParams(location.search).get('scenario');
+  reset(Object.hasOwn(scenarios, scenario) ? scenario : 'traverse');
   frame(0);
   $('loading').hidden = true;
   render.setAnimationLoop(frame);
