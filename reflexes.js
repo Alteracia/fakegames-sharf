@@ -1,5 +1,6 @@
 import { Vector3, MathUtils } from 'three';
 import { MASS } from './forces.js';
+import { below, surfaceAt, footprint } from './terrain.js';
 
 const { smoothstep, clamp, lerp } = MathUtils;
 const UP = new Vector3(0, 1, 0);
@@ -96,7 +97,8 @@ export class Reflexes {
     const plant = lead ? 1 : -0.23;
     const step = this.direction.clone().multiplyScalar(plant * (0.43 - 0.18 * load));
     step.addScaledVector(this.left, l.sign * 0.095);
-    const lift = lead ? Math.sin(Math.PI * clamp(this.time / 0.18, 0, 1)) : 0;
+    const time = l.touchdown === undefined ? 0.18 : clamp(0.1 + l.touchdown, 0.12, 0.22);
+    const lift = lead ? Math.sin(Math.PI * clamp(this.time / time, 0, 1)) : 0;
     const reach = step.setY(-0.68 + 0.12 * lift).normalize();
     const fold = down()
       .addScaledVector(this.forward, 0.67)
@@ -173,7 +175,26 @@ export class Reflexes {
     // during the fall, since a planted boot or palm changes this trajectory.
     const h = Math.max(0, this.head.center.y - this.head.radius);
     const vy = this.head.velocity.y;
-    const tHit = (vy + Math.sqrt(vy * vy + 19.62 * h)) / 9.81;
+    let tHit = (vy + Math.sqrt(vy * vy + 19.62 * h)) / 9.81;
+    if (s.terrain) {
+      const impact = (part) => {
+        const p = part.center,
+          v = part.velocity;
+        let last = p.y;
+        for (let t = 0; t <= 0.7; t += 0.025) {
+          const y = p.y + v.y * t - 4.905 * t * t;
+          const hit = surfaceAt(p.x + v.x * t, p.z + v.z * t, last + part.radius);
+          if (hit && y <= hit.y + part.radius) return t;
+          last = y;
+        }
+        return 0.725;
+      };
+      tHit = impact(this.head);
+      for (const l of this.limbs) {
+        l.impact = impact(l.hand);
+        l.touchdown = impact(l.boot);
+      }
+    }
     const urgent = 1 - smoothstep(tHit, 0.075, 0.36);
     const topple = smoothstep(horizontal(massVelocity).length(), 1.15, 3.25);
     const protect = Math.max(urgent, load * 0.78, topple);
@@ -200,7 +221,13 @@ export class Reflexes {
     this.point(this.head, this.head.ray, chin, 113, 7.2, 35, 0.42);
     for (const limb of this.limbs) {
       this.legs(limb, load, protect);
-      this.arms(limb, front, side, load, urgent);
+      this.arms(
+        limb,
+        front,
+        side,
+        load,
+        s.terrain ? Math.max(urgent, 1 - smoothstep(limb.impact, 0.03, 0.23)) : urgent
+      );
     }
     f.reflex =
       this.groundTime !== null
@@ -246,8 +273,8 @@ export class Reflexes {
     const boots = [];
     let support = null;
     for (const l of this.limbs) {
-      if (!f.contacts.includes(l.boot.key)) {
-        if (l.boot.center.y > 0.064) l.free = true;
+      if (!f.contacts.includes(l.boot.key) || (s.terrain && !this.doll.supports.has(l.boot.key))) {
+        if (l.boot.center.y - (s.terrain ? below(l.boot.center).y : 0) > 0.064) l.free = true;
         continue;
       }
       boots.push(l.boot);
@@ -265,11 +292,17 @@ export class Reflexes {
     }
     // Extrapolate one pendulum time constant. Allow 35 mm of ankle
     // correction and require 54 ms of continuous support under the load.
-    const reach = horizontal(velocity).multiplyScalar(Math.sqrt(Math.max(0, com.y) / 9.81));
+    const base = s.terrain ? this.doll.supports.get(support.boot.key).point.y : 0;
+    const reach = horizontal(velocity).multiplyScalar(Math.sqrt(Math.max(0, com.y - base) / 9.81));
     f.saveMargin = supportMargin(boots, com.add(reach));
+    if (s.terrain) {
+      const points = boots.flatMap((b) => footprint(b.center, s.yaw, b.center.y + 0.07)?.points ?? []);
+      if (!points.length) return;
+      f.saveMargin = Math.min(...normals.map((n) => Math.max(...points.map((p) => p.dot(n))) - com.dot(n)));
+    }
     const balanced =
       f.saveMargin > -0.035 &&
-      this.hips.center.y > 0.6 &&
+      this.hips.center.y - base > 0.6 &&
       this.chest.ray.y > 0.8 &&
       velocity.y > -1.25 &&
       s.windForce < 0.92 * MASS * 9.81 &&

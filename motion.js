@@ -1,6 +1,11 @@
 import { Quaternion, Vector3 } from 'three';
 import { clamp, smoothstep } from './simulation.js';
 
+export function withTerrain(bank, extra) {
+  if (bank.joints.join() !== extra.joints.join()) throw Error('Incompatible terrain skeleton');
+  return { joints: bank.joints, clips: { ...bank.clips, ...extra.clips } };
+}
+
 // The bank contains local joint rotations and hip motion without planar travel.
 // Sampling into a separate pose prevents procedural offsets feeding the next tick.
 export class Motion {
@@ -44,6 +49,20 @@ export class Motion {
       const stepChange = key === 'speedUp' || key === 'slowDown';
       const phase = stepChange ? s.phase : t;
       this.layer(key, phase, (stepChange ? 0.48 * taper : 0.23) * Math.sin(t * Math.PI) * (1 - s.recovery));
+    }
+    s.terrainClip = null;
+    if (s.terrain) {
+      const gait = s.active * (1 - s.run) * (1 - 0.65 * s.recovery);
+      this.layer('rough', s.phase, gait * s.rough);
+      if (s.rough > 0.35 && gait > 0.15) s.terrainClip = 'rough';
+      if (s.transfer) {
+        const { key, t, weight } = s.transfer;
+        this.layer(key, t, weight * gait);
+        s.terrainClip = key;
+      }
+      const beam = s.narrow * (0.63 + 0.29 * gait) * (1 - 0.5 * s.recovery);
+      this.layer('beam', s.phase, beam);
+      if (beam > 0.2) s.terrainClip = 'beam';
     }
     const turn = smoothstep(Math.abs(s.turn), 0.35, 3) * 0.52 * (1 - s.run);
     this.layer(s.turn > 0 ? 'turnL' : 'turnR', s.phase, turn * taper);

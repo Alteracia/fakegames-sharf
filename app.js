@@ -2,6 +2,8 @@ import * as T from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { Simulation, STEP, scenarios, clamp, dir, vector, script } from './simulation.js';
 import { Rig } from './rig.js';
+import { withTerrain } from './motion.js';
+import { surfaceAt, up } from './terrain.js';
 import { createWorld } from './world.js';
 import { gustSpeed } from './forces.js';
 
@@ -103,7 +105,11 @@ function selectUI() {
 
 function reset(name, keepWind = false) {
   const wind = keepWind ? sim?.override : null;
-  sim = new Simulation(name);
+  if (!keepWind && !handView) {
+    camYaw = scenarios[name]?.spawn ? 0.98 : -0.86;
+    camPitch = scenarios[name]?.spawn ? 0.22 : 0.072;
+  }
+  sim = new Simulation(name, name === 'manual' && sim?.terrain ? sim.course : name);
   if (wind) sim.setWind(wind.speed, wind.angle);
   accumulator = 0;
   rig.reset();
@@ -129,6 +135,12 @@ function advance() {
   sim.advance(manualInput());
   rig.evaluate(sim);
   const record = {
+    course: sim.course,
+    y: sim.position.y,
+    verticalSpeed: sim.verticalSpeed,
+    surfaceL: sim.support[0] ? (rig.feet[0].patch?.id ?? 'flat') : '',
+    surfaceR: sim.support[1] ? (rig.feet[1].patch?.id ?? 'flat') : '',
+    braking: sim.braking,
     time: sim.time,
     mode: sim.mode,
     state: sim.gait,
@@ -161,7 +173,9 @@ function advance() {
     phase: sim.phase,
     clip: sim.fall
       ? (sim.fall.clip ?? 'ragdoll')
-      : sim.transition?.key || (sim.run > 0.5 ? 'run' : sim.active > 0.1 ? 'walk' : 'idle'),
+      : sim.terrainClip ||
+        sim.transition?.key ||
+        (sim.run > 0.5 ? 'run' : sim.active > 0.1 ? 'walk' : 'idle'),
     recovery: sim.recovery,
     steering: sim.steering,
   };
@@ -258,6 +272,29 @@ function updateUI() {
             : Math.round(Math.abs(relative)) + '° ' + (relative > 0 ? 'left' : 'right');
     const fields = [
       ['State', sim.gait],
+      ...(sim.terrain
+        ? [
+            [
+              'Footing',
+              sim.fall
+                ? sim.fall.rise
+                  ? 'Rising'
+                  : sim.fall.contacts.length
+                    ? 'Contact'
+                    : 'Airborne'
+                : sim.braking > 0.5
+                  ? 'Braking'
+                  : sim.narrow > 0.5
+                    ? 'Balancing'
+                    : sim.transfer
+                      ? 'High step'
+                      : sim.rough > 0.4
+                        ? 'Uneven'
+                        : 'Level',
+            ],
+            ['Elevation', sim.position.y.toFixed(2) + ' m'],
+          ]
+        : []),
       ['Speed', sim.speed.toFixed(2) + ' m/s'],
       ['Wind', sim.windSpeed.toFixed(1) + ' m/s'],
       ['Drag', Math.round(sim.windForce) + ' N'],
@@ -349,6 +386,8 @@ function input() {
   $('choose').onclick = () => {
     $('menu').hidden = !$('menu').hidden;
     $('choose').setAttribute('aria-expanded', String(!$('menu').hidden));
+    if (!$('menu').hidden)
+      $('menu').querySelector('[aria-current=true]')?.scrollIntoView({ block: 'nearest' });
   };
   Object.entries(scenarios).forEach(([key, scene], i) => {
     const entry = document.createElement('button');
@@ -540,7 +579,7 @@ function inspector() {
     [sim.desired, sim.velocity, sim.wind].forEach((v, i) => {
       const a = arrows[i];
       a.position.copy(sim.position);
-      a.position.y = i === 2 ? (sim.fall ? Math.max(...sim.body.heights) + 0.38 : 1.77) : 0.05 + i * 0.02;
+      a.position.y += i === 2 ? (sim.fall ? Math.max(...sim.body.heights) + 0.38 : 1.77) : 0.05 + i * 0.02;
       a.visible = v.lengthSq() > 0.001;
       if (a.visible) {
         a.setDirection(v.clone().normalize());
@@ -563,10 +602,12 @@ function inspector() {
       }
       ring.visible = f.planted;
       ring.position.copy(f.anchor);
-      ring.position.y = 0.019;
+      ring.position.y += 0.019;
+      ring.quaternion.setFromUnitVectors(up, f.patch?.normal ?? up);
       cross.visible = !f.planted;
       cross.position.copy(f.landing);
-      cross.position.y = 0.021;
+      cross.position.y += 0.021;
+      cross.quaternion.setFromUnitVectors(up, f.targetPatch?.normal ?? up);
     });
   };
 }
@@ -611,8 +652,13 @@ function frame(ms) {
   if (changed) updateUI();
   const focus = rig.group.position.clone();
   const fall = sim.fall;
-  const down = fall?.framing ?? 0;
-  focus.y = 0.805 - 0.32 * down;
+  const upright = sim.terrain && fall ? T.MathUtils.smoothstep(fall.rise, 0.74, 1) : 0;
+  const down = (fall?.framing ?? 0) * (1 - upright);
+  if (sim.terrain && fall) {
+    const chest = rig.bones.Spine2.getWorldPosition(new T.Vector3());
+    // Match the walking camera before the recovery state is released.
+    focus.y = T.MathUtils.lerp(chest.y - 0.21, focus.y + 0.805, upright) + 0.42 * down;
+  } else focus.y += 0.805 - 0.32 * down;
   // Keep the full length of a fallen character visible on a portrait screen.
   const horizontalFit = 0.93 / cam.aspect;
   let distance = dist * T.MathUtils.lerp(framing, Math.max(framing, horizontalFit), down);
@@ -624,6 +670,15 @@ function frame(ms) {
   }
   cam.position.copy(focus).addScaledVector(dir(camYaw), Math.cos(camPitch) * distance);
   cam.position.y += Math.sin(camPitch) * distance + (handView ? 0.18 * distance : 0.62) * down;
+  if (sim.terrain) {
+    for (let i = 1; i <= 12; i++) {
+      const t = i / 12,
+        p = focus.clone().lerp(cam.position, t);
+      const h = surfaceAt(p.x, p.z).y;
+      const clearance = handView ? t * 0.095 : 0.18;
+      cam.position.y += Math.min(Math.max(0, h + clearance - p.y) / t, distance * 0.4);
+    }
+  }
   cam.lookAt(focus);
   world(sim, rig, cam);
   inspect();
@@ -634,12 +689,13 @@ async function start() {
   render = new T.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
   render.shadowMap.enabled = true;
   render.shadowMap.type = T.PCFSoftShadowMap;
-  const [asset, bank, physics] = await Promise.all([
+  const [asset, bank, extra, physics] = await Promise.all([
     new GLTFLoader().loadAsync('boy.glb'),
     fetch('motion/accad.json').then((r) => r.json()),
+    fetch('motion/terrain.json').then((r) => r.json()),
     window.Ammo({ locateFile: (name) => '/addons/libs/' + name }),
   ]);
-  rig = new Rig(asset.scene, bank, physics);
+  rig = new Rig(asset.scene, withTerrain(bank, extra), physics);
   scene.add(rig.group);
   world = createWorld(scene);
   inspect = inspector();

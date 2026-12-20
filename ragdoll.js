@@ -1,6 +1,7 @@
 import { Vector3, Quaternion, MathUtils } from 'three';
 import { MASS, AIR_DENSITY } from './forces.js';
 import { Reflexes } from './reflexes.js';
+import { surfaces, below } from './terrain.js';
 
 const X = new Vector3(1, 0, 0),
   Y = new Vector3(0, 1, 0),
@@ -99,10 +100,11 @@ export class Ragdoll {
     this.world.getSolverInfo().set_m_splitImpulse(true);
     // Work in a local coordinate system even after a long run.
     this.origin = s.position.clone();
+    this.terrain = s.terrain;
     this.floor = this.body(
-      this.keep(new A.btBoxShape(this.vec(100, 0.5, 100))),
+      this.terrain ? this.courseShape() : this.keep(new A.btBoxShape(this.vec(100, 0.5, 100))),
       0,
-      new Vector3(0, -0.5, 0),
+      this.terrain ? this.origin.clone().negate() : new Vector3(0, -0.5, 0),
       new Quaternion(),
       0
     );
@@ -118,6 +120,7 @@ export class Ragdoll {
     const pelvis = position(rig.bones.Hips);
     const correction = s.velocity
       .clone()
+      .setY(s.verticalSpeed)
       .sub(rig.current[0].p.clone().sub(rig.previous[0].p).divideScalar(s.dt));
     for (const [i, def] of parts.entries()) {
       const state = frame(def);
@@ -154,6 +157,23 @@ export class Ragdoll {
       if (def.parent) this.connect(this.byName.get(def.parent), p);
     }
     this.reflexes = new Reflexes(this, s);
+  }
+
+  courseShape() {
+    const A = this.A;
+    const mesh = this.keep(new A.btTriangleMesh(true, false));
+    const vs = Array.from({ length: 3 }, () => this.keep(new A.btVector3(0, 0, 0)));
+    for (const faces of surfaces.values())
+      for (const { a, b, c, normal } of faces) {
+        if (!normal.lengthSq()) continue;
+        vs[0].setValue(a.x, a.y, a.z);
+        vs[1].setValue(b.x, b.y, b.z);
+        vs[2].setValue(c.x, c.y, c.z);
+        mesh.addTriangle(...vs, false);
+      }
+    const shape = this.keep(new A.btBvhTriangleMeshShape(mesh, true, true));
+    shape.setMargin(0.001);
+    return shape;
   }
 
   keep(item) {
@@ -224,8 +244,15 @@ export class Ragdoll {
   }
 
   // Compute air speed at each moving centre. A broadside limb catches more
-  // wind than one pointing downwind. Shelter increases near the ground.
+  // wind than one pointing downwind. Use pose-relative exposure.
   pressure(s) {
+    const base = this.terrain
+      ? Math.min(
+          ...this.parts.map(
+            (p) => p.center.y - p.radius - 0.5 * Math.max(0, p.length - 2 * p.radius) * Math.abs(p.ray.y)
+          )
+        )
+      : 0;
     const total = new Vector3();
     let weighted = 0,
       sum = 0;
@@ -234,7 +261,7 @@ export class Ragdoll {
       const speed = v.length();
       const projected = Math.abs(p.ray.dot(v)) / (speed || 1);
       const area = p.area * (p.length ? 0.34 + 0.66 * Math.sqrt(Math.max(0, 1 - projected ** 2)) : 1);
-      const y = p.center.y;
+      const y = p.center.y - base;
       const exposure = 0.09 + 0.91 * MathUtils.smoothstep(y, 0.09, 0.97);
       const force = v.multiplyScalar(0.5 * AIR_DENSITY * area * speed * exposure);
       // The centre of pressure is a little above the centre of mass in
@@ -250,6 +277,7 @@ export class Ragdoll {
   }
   contacts() {
     const touching = new Set();
+    this.supports = new Map();
     for (let i = 0; i < this.dispatcher.getNumManifolds(); i++) {
       const manifold = this.dispatcher.getManifoldByIndexInternal(i);
       const a = manifold.getBody0().getUserIndex(),
@@ -257,7 +285,14 @@ export class Ragdoll {
       if (a && b) continue;
       for (let j = 0; j < manifold.getNumContacts(); j++) {
         const c = manifold.getContactPoint(j);
-        if (c.getDistance() < 0.003) touching.add(this.parts[(a || b) - 1].key);
+        if (c.getDistance() >= 0.003 || !(a || b)) continue;
+        const key = this.parts[(a || b) - 1].key;
+        touching.add(key);
+        const normal = read(c.get_m_normalWorldOnB()).multiplyScalar(a ? 1 : -1);
+        if (normal.y > 0.64 && c.getAppliedImpulse() > 0) {
+          const point = read(a ? c.getPositionWorldOnB() : c.getPositionWorldOnA()).add(this.origin);
+          this.supports.set(key, { point, normal });
+        }
       }
     }
     return [...touching];
@@ -294,17 +329,19 @@ export class Ragdoll {
       s.velocity.addScaledVector(p.velocity, p.mass / MASS);
       energy += p.mass * (p.velocity.lengthSq() + 0.012 * p.spin.lengthSq());
     }
+    s.verticalSpeed = this.terrain ? s.velocity.y : 0;
     s.velocity.y = 0;
     s.speed = s.velocity.length();
     f.rmsSpeed = Math.sqrt(energy / MASS);
     const pelvis = this.parts[0].joint;
-    s.position.set(pelvis.x, 0, pelvis.z);
+    s.floor = this.terrain ? below(pelvis, 0.04).y : 0;
+    s.position.set(pelvis.x, s.floor, pelvis.z);
     const chest = this.byName.get('Spine2').basis;
     f.angle = Y.clone().applyQuaternion(chest).angleTo(Y);
     f.chest = chest.clone();
     // A curled landing can balance on hands and shins without the chest
     // ever touching the floor. Let those stable contacts support a get-up.
-    const supported = f.contacts.length && f.time > 0.6 && f.rmsSpeed < 0.39;
+    const supported = this.supports.size && f.time > 0.6 && f.rmsSpeed < 0.39;
     if (f.impact === null && (supported || f.contacts.some((key) => /Hips|Spine|Neck|UpLeg/.test(key))))
       f.impact = f.time;
   }
@@ -316,7 +353,7 @@ export class Ragdoll {
       j.quaternion.copy(this.start[i].q);
     });
     const pelvis = this.parts[0].joint;
-    rig.group.position.set(pelvis.x, 0, pelvis.z);
+    rig.group.position.set(pelvis.x, this.terrain ? below(pelvis, 0.04).y : 0, pelvis.z);
     rig.group.updateMatrixWorld(true);
     rig.bones.Hips.position.copy(rig.bones.Hips.parent.worldToLocal(pelvis.clone()));
     for (const p of this.parts) {

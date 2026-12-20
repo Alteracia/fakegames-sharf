@@ -10,6 +10,26 @@ For a different port in PowerShell, set `$env:WIND_PORT = '5176'` before launchi
 
 ## Try it
 
+The five terrain scenarios share a meadow. Choose one in the scenario menu, then use WASD or the touch stick to take control without changing the course. Restart returns to that route’s starting point. The seven original scenarios keep their level ground. The earlier video preview shows the flat scenarios.
+
+| Route | What to try |
+| --- | --- |
+| [Rolling meadow](http://127.0.0.1:5174/?scenario=meadow) | Watch the knees, ankles and hip height as the boy crosses a slope. |
+| [Rock steps](http://127.0.0.1:5174/?scenario=steps) | Follow the toe past the second rock and watch the descent from the shelf. |
+| [Log crossing](http://127.0.0.1:5174/?scenario=log) | Pause halfway across. Orbit to the front to see the narrow stance and counterbalancing arms. |
+| [Log crosswind](http://127.0.0.1:5174/?scenario=logwind) | A lateral gust at 5.5 seconds can knock the boy into the hollow. Try the same crossing with Calm selected. |
+| [Cliff edge](http://127.0.0.1:5174/?scenario=edge) | Watch the run slow to a stop before a tail gust at 4.6 seconds. |
+
+## Terrain and footing
+
+`terrain.js` defines the surfaces for rendering, foot placement and Bullet collision. A short vertical search can find either the crown of the log or the meadow underneath. `traversal.js` fits each landing across the heel, ball and toe, prefers the flat tops of stones and checks clearance against the shape of the boot. On the log the controller slows down, brings the feet closer together and adds small steering corrections.
+
+`rig.js` corrects the calf weights on the boot soles at load time. The source GLB stays intact. During stance the ankle rolls around the heel or toe and holds a fixed position while the tread is flat. The legs solve against the same world positions between simulation ticks. As one leg unloads, the pelvis shifts toward the other leg and the spine counterbalances. On a step up the toe lifts before moving forward. On a step down the heel clears the edge before descending.
+
+On the course, `forces.js` checks balance every tick. The loaded area of each sole limits how far the body can lean. Momentum, wind loading, the remaining swing time and reachable footholds determine whether a step can arrest a fall. The course never redirects or shields the wind. The motion trace includes the course, elevation, vertical speed, supporting surfaces, braking and active motion clip.
+
+## Flat ground
+
 Open [Fall reflexes](http://127.0.0.1:5174/?scenario=reflexes) on the default port or watch the [recorded preview](preview.mp4). The first gust arrives at 2.9 seconds. Watch the left boot plant and the boy regain his footing. The wind reverses, then a stronger gust at 7.5 seconds pitches him forward. Press **T** twice for quarter speed and **I** to see how he reaches, bends his elbows and lands. Both gusts use the same controller as manual play.
 
 To check the hands, pause **Fall reflexes** near 10.2 seconds. Press **J** to see the right hand, again for the left hand and once more to return to the original view. Drag to orbit and press the period key to step through lift-off. In **Calm reference**, watch the fingers curl as the walk becomes a run near 4 seconds and relax again after 9 seconds.
@@ -67,9 +87,11 @@ At each substep, `reflexes.js` predicts the fall direction from the initial tip,
 
 The inspector shows the current reflex and marks ground contacts in gold. In the CSV, `stepMargin` measures the signed distance inside the estimated support boundary in metres. `headTimeToFloor` estimates seconds remaining before contact under gravity. `firstBrace` identifies the first hand or forearm to touch. `braceTime`, `coreContactTime` and `headContactTime` are seconds since the start of that ragdoll episode. A blank field means the event has not occurred or the measurement is unavailable.
 
-`ground.js` waits for supported, low-speed motion for at least 0.23 seconds after the gust subsides. It derives the recovery heading from the settled spine and the route from the chest and shoulders. Front and side landings blend into a recorded push-up and crouch. Back and seated landings tuck the knees and rock forward into the crouch. Both routes use the recorded stand-up. A new gust can return the character to physics partway through recovery. Steering returns gradually over 0.6 seconds after standing.
+`ground.js` starts the get-up after 0.23 seconds of quiet ground contact. On terrain, if collisions keep the body moving, the controller accepts a supported pose 0.72 seconds after impact. A final timeout starts the rise 2.4 seconds after the fall even if contact flickers. These limits apply once the gust subsides. A new gust can interrupt the animation. Steering returns over 0.6 seconds after standing.
 
-The skin is reconstructed from joint rotations with fixed bone lengths. The vertical ground correction checks all skinned vertices to keep the hair, sleeves and boots clear of the surface.
+The controller chooses a pair of footholds once at the start of recovery. The pelvis moves from its actual landing position toward the stance in a single motion. The feet tuck in sequence and stay planted through the crouch. On terrain, back and seated landings rock forward into a 2.32-second rise. Front and side landings use a recorded push-up and crouch, taking 2.72 seconds to stand.
+
+Open ground uses the skinned mesh to correct clearance. Between rocks, across a sharp edge or underneath the log, the controller limits how far a skin contact can move the pelvis during impact. It then relaxes collision corrections for the head and limbs during the rise. Temporary clipping is intentional. The final boot placements still follow the actual terrain.
 
 ### Hands and wrists
 
@@ -84,19 +106,28 @@ All five digits on each hand have three animated joints. Grip, finger spread and
 - `simulation.js` advances the world at 60 fixed updates per simulated second. The direction the boy wants to face is separate from his velocity. Wind adds the difference between relative airflow drag and the drag already implicit in his calm gait. The controller applies steering and braking while a boot is supporting him.
 - `motion.js` samples the prepared clips into an independent pose and blends them by foot phase, speed, turning and transitions. The controller owns horizontal travel. The clips supply rhythm, sway, bounce and joint motion.
 - `rig.js` adds recoil and a slower counterlean through the hips, spine, head and arms. Two leg solves keep contact points fixed during support, including heel and toe roll. The next footfall adapts to velocity, reach, phase and the direction of a stumble.
+- `traversal.js` looks ahead on steep grassy banks and shortens the stride in both directions. The boot placement and walking controllers use the same slope limit, while the side of the log and the cliff remain separate obstacles.
 - `world.js` builds the environment and moves the grass, seeds and wind streaks with the same wind vector. `app.js` handles playback, interpolation, input, camera and inspection.
 
-The model assumes a 1.62 m character, 42 kg mass, air density of 1.225 kg/m³ and level ground. Drag areas, reaction times, friction, joint limits and reach are animation tuning parameters. The physics uses capsule, sphere and box proxies on a level floor. The decorative landscape has no colliders. The get-up blends skeletal animation with procedural contact adjustments after the ragdoll settles.
+The model assumes a 1.62 m character, 42 kg mass and air density of 1.225 kg/m³. Drag areas, reaction times, friction, joint limits and reach are animation tuning parameters. The character uses capsule, sphere and box proxies. The course uses static terrain triangles. Decorative grass, pebbles and distant scenery have no colliders. The get-up blends skeletal animation with procedural contact adjustments after the ragdoll settles.
 
 ## Verify
 
-The hand checks compare the thumb and finger joints at rest and during a run. In each maximum-wind recovery, the tests reconstruct the palm normal from the knuckles, check the height of the palm mesh and measure horizontal movement while the hand supports weight.
+The hand checks compare the thumb and finger joints at rest and during a run. During recovery the tests reconstruct the palm normal from the knuckles, check the height of the palm mesh and measure movement along the supporting surface while the hand bears weight.
+
+Recovery tests cover the hillside, the gap between stones, a cliff edge and landings beside and underneath the log. They check the time to stand, wrist and knee movement, pelvis speed, boot drift and the return of steering. On open ground they also check continuous skin and palm contact. Separate walking tests climb and descend both steep banks alongside the log.
+
+The terrain checks track the deformed vertices of each planted boot separately, including halfway between simulation ticks on the log, meadow and stone routes. They check for less than 1 mm of contact error and drift during flat contact, and verify that the centre of mass shifts smoothly toward each supporting leg on the log. They also compare the same sideways gust on a log and on wide ground, verify unchanged drag at two elevations, and test a late stop with no wind, a manual takeover halfway across the log and a second gust during a hillside recovery.
 
 Run `node tools/verify.mjs` from the root. This loads the same Bullet binary as the browser and checks skinned geometry, boot anchors, drift, lean, running flight, reversal, fall and recovery at simulated render rates of 30, 60 and 120 Hz. It checks a successful saving step, the order of hand and body contacts in four directions, quadratic drag, low-wind sensitivity to direction and foot timing, getting knocked over during recovery, and 36 maximum-wind cases spanning twelve bearings and three movement commands. The tests require recovery from front, back and both side landings. Rendering speed depends on the GPU.
 
 ## Rebuild the motion bank
 
-The prepared file is included. This optional step needs Python with NumPy and SciPy. It was tested with Python 3.13, NumPy 2.4 and SciPy 1.18.
+Both prepared files are included. Rebuilding needs Python with NumPy and SciPy. It was tested with Python 3.13, NumPy 2.4 and SciPy 1.18.
+
+To rebuild the terrain tracks, save [36_01.bvh](https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/master/data/036/36_01.bvh) and [89_06.bvh](https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/master/data/089/89_06.bvh) in `.work/`. Run `python tools/prepare.py --terrain` and then `npm test`. The conversion checks both hashes and keeps the existing ACCAD tracks intact.
+
+To rebuild the base tracks, follow these steps.
 
 1. Put the [original ACCAD Male 1 archive](https://accad.osu.edu/sites/accad.osu.edu/files/Male1_bvh.zip) in `.work/Male1_bvh.zip`. Create the directory if needed. Leave the archive zipped.
 2. Run `python tools/prepare.py` to rebuild the motion bank. The converter verifies the archive hash before using the inspected frame ranges.

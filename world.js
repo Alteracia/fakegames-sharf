@@ -1,5 +1,6 @@
 import * as T from 'three';
 import { clamp, lerp, dir } from './simulation.js';
+import { surfaces, meadowAt, below, up, trunk } from './terrain.js';
 
 const TAU = Math.PI * 2;
 const V = T.Vector3;
@@ -179,6 +180,70 @@ function smooth(a, b, x) {
   return t * t * (3 - 2 * t);
 }
 
+function courseMeshes(scene, ground, uniforms) {
+  const course = new T.Group();
+  scene.add(course);
+  const rock = new T.MeshStandardMaterial({ roughness: 1, flatShading: true });
+  const bark = rock.clone(),
+    cut = rock.clone();
+  for (const mat of [rock, bark, cut]) {
+    mat.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, uniforms);
+      shader.vertexShader =
+        'varying vec3 pWorld;\n' +
+        shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\npWorld = position;');
+      shader.fragmentShader =
+        'varying vec3 pWorld;\n' +
+        noiseGLSL +
+        shader.fragmentShader.replace(
+          '#include <color_fragment>',
+          '#include <color_fragment>\n' +
+            (mat === rock
+              ? `
+          vec2 strata=vec2(pWorld.x+pWorld.z*.81,pWorld.y*1.6+pWorld.z*.46);
+          strata.y+=.23*fbm(strata*2.);
+          float grain=fbm(strata*4.)+.18*noise(strata*136.);
+          float seams=smoothstep(.43,.58,fbm(strata*vec2(4.,24.)));
+          vec3 slate=mix(vec3(.061,.053,.041),vec3(.29,.26,.23),grain);
+          diffuseColor.rgb=slate*(.68+.37*seams+.17*noise(strata*40.));
+        `
+              : mat === bark
+                ? `
+          vec2 uv=vec2(atan(pWorld.x,pWorld.y+${-trunk.y})*6.,pWorld.z*1.9);
+          uv.x+=.45*noise(uv*.52);
+          float wood=fbm(uv)+.19*noise(uv*vec2(8.,3.))+.09*noise(pWorld.xz*113.);
+          float ridges=smoothstep(.37,.53,wood);
+          vec3 bark=mix(vec3(.043,.021,.014),vec3(.29,.145,.063),wood*ridges);
+          float moss=smoothstep(.63,.78,fbm(pWorld.xz*4.))*smoothstep(-.16,.045,pWorld.y);
+          diffuseColor.rgb=mix(bark,vec3(.11,.12,.038),moss)*(.74+.4*noise(uv*25.));
+        `
+                : `
+          vec2 wood=pWorld.xy+vec2(.014,${-trunk.y});
+          float r=length(wood)+.006*fbm(wood*40.);
+          float rings=sin(r*390.+.5*sin(r*90.));
+          diffuseColor.rgb=mix(vec3(.5,.263,.105),vec3(.19,.084,.027),
+            .18+.14*rings+.16*noise(wood*150.)+.5*smoothstep(.17,.198,r));
+        `)
+        );
+    };
+    mat.customProgramCacheKey = () => mat.uuid;
+  }
+  for (const [id, faces] of surfaces) {
+    const material =
+      id === 'meadow' || id === 'bluff' ? ground : id === 'log' ? bark : id === 'cut' ? cut : rock;
+    const buffer = [];
+    for (const { a, b, c } of faces) for (const p of [a, b, c]) buffer.push(p.x, p.y, p.z);
+    const geometry = new T.BufferGeometry();
+    geometry.setAttribute('position', new T.Float32BufferAttribute(buffer, 3));
+    geometry.computeVertexNormals();
+    const mesh = new T.Mesh(geometry, material);
+    mesh.castShadow = id !== 'meadow';
+    mesh.receiveShadow = true;
+    course.add(mesh);
+  }
+  return course;
+}
+
 function meadow(scene, uniforms, random) {
   const ground = new T.MeshStandardMaterial({ roughness: 1 });
   ground.onBeforeCompile = (shader) => {
@@ -208,6 +273,12 @@ function meadow(scene, uniforms, random) {
   const plane = new T.Mesh(new T.PlaneGeometry(50, 50).rotateX(-Math.PI * 0.5), ground);
   plane.receiveShadow = true;
   scene.add(plane);
+  const course = courseMeshes(scene, ground, uniforms);
+  const heights = new Float32Array(89 * 105);
+  for (let j = 0; j <= 104; j++)
+    for (let i = 0; i <= 88; i++) heights[j * 89 + i] = meadowAt(i / 4 - 11, j / 4 - 10).y;
+  const heightMap = new T.DataTexture(heights, 89, 105, T.RedFormat, T.FloatType);
+  heightMap.needsUpdate = true;
   // One instanced draw for all the bending blades. Positions wrap on a world
   // grid so texture, seed heads and grass move past at the same speed.
   const g = new T.InstancedBufferGeometry();
@@ -232,12 +303,28 @@ function meadow(scene, uniforms, random) {
   const grass = new T.Mesh(
     g,
     new T.ShaderMaterial({
-      uniforms,
+      uniforms: { ...uniforms, heightMap: { value: heightMap } },
       side: T.DoubleSide,
       vertexShader:
         noiseGLSL +
         `
       attribute vec4 blade;
+      uniform sampler2D heightMap;
+      uniform bool course;
+      float surface(vec2 p){
+        if(!course) return 0.;
+        if(p.x>=4. && p.x<11. && p.y>=-8. && p.y<3.) {
+          float edge=smoothstep(4.,6.375,p.x)*(1.-smoothstep(8.5,10.875,p.x));
+          return edge*smoothstep(-8.,-2.,p.y)*(1.32+.12*(1.-edge)*sin(4.*p.x+p.y));
+        }
+        vec2 uv=clamp((p+vec2(11.,10.))*4.,vec2(0.),vec2(88.,104.));
+        ivec2 ij=ivec2(min(uv,vec2(87.,103.)));
+        vec2 f=uv-vec2(ij);
+        float a=texelFetch(heightMap,ij,0).r;
+        float b=texelFetch(heightMap,ij+ivec2(1),0).r;
+        float c=texelFetch(heightMap,ij+(f.x>f.y?ivec2(1,0):ivec2(0,1)),0).r;
+        return a*(1.-max(f.x,f.y))+b*min(f.x,f.y)+c*abs(f.x-f.y);
+      }
       uniform vec2 center, wind,scroll;
       uniform float time;
       varying vec3 col;
@@ -247,7 +334,7 @@ function meadow(scene, uniforms, random) {
         float t=position.y;
         float d=length(o);
         float density=noise(p*.81)+.2*noise(p*2.1);
-        float cover=smoothstep(.72,1.95,d);
+        float cover=course ? smoothstep(1.02,2.38,d) : smoothstep(.72,1.95,d);
         float h=blade.z*(.035+.965*cover)*(.24+.93*smoothstep(.28,.83,density));
         h*=1.-smoothstep(8.,10.4,d);
         float phi=blade.w*6.283;
@@ -257,7 +344,7 @@ function meadow(scene, uniforms, random) {
         vec2 bend=(wind/(10.+w))*(.8+pulse*.77)+.12*sin(2.*time+phi+p.x*4.);
         vec2 pos=p+(spin*(.025+blade.w*.045)+h*bend)*t*t;
         pos+=vec2(spin.y,-spin.x)*position.x*min(.014,h*.087);
-        vec3 world=vec3(pos.x,h*t*(1.-.39*length(bend))-.006,pos.y);
+        vec3 world=vec3(pos.x,surface(p)+h*t*(1.-.39*length(bend))-.006,pos.y);
         vec3 root=mix(vec3(.031,.043,.012),vec3(.092,.066,.013),blade.w);
         vec3 tip=mix(vec3(.34,.281,.036),vec3(1.,.61,.156),blade.w);
         col=mix(root,tip,t)*(.69+.40*pulse+.12*spin.x);
@@ -293,14 +380,16 @@ function meadow(scene, uniforms, random) {
   stones.receiveShadow = true;
   scene.add(stones);
   return (center) => {
-    plane.position.copy(center);
+    course.visible = uniforms.course.value;
+    plane.visible = !course.visible;
+    plane.position.copy(center).setY(0);
     for (let i = 0; i < rocks.length; i++) {
       const { x, z, size, range, yaw } = rocks[i];
       const px = x - Math.round((x - center.x) / range) * range;
       const pz = z - Math.round((z - center.z) / range) * range;
       const d = Math.hypot(center.x - px, center.z - pz);
-      const f = size < 0.08 ? 1 : smooth(2, 5, d) * (1 - smooth(13, 16, d));
-      piece.position.set(px, -0.1 * size, pz);
+      const f = size < 0.08 ? 1 : course.visible ? 0 : smooth(2, 5, d) * (1 - smooth(13, 16, d));
+      piece.position.set(px, (course.visible ? meadowAt(px, pz).y : 0) - 0.1 * size, pz);
       piece.rotation.set(0.05 + yaw * 0.082, yaw, 0.12);
       piece.scale.set(size * 1.34, size * 0.69, size).multiplyScalar(f);
       piece.updateMatrix();
@@ -411,8 +500,9 @@ function handShade(scene) {
   const disks = Array.from({ length: 6 }, () => blob(scene));
   const a = new V(),
     b = new V();
-  return (hand) => {
-    if (hand.wrist.getWorldPosition(a).y > 0.34) {
+  return (hand, terrain) => {
+    hand.wrist.getWorldPosition(a);
+    if (a.y - (terrain ? below(a).y : 0) > 0.34) {
       for (const disk of disks) disk.visible = false;
       return;
     }
@@ -423,11 +513,14 @@ function handShade(scene) {
       const end = i ? digit[2].end : hand.chains[1][0].bone;
       root.getWorldPosition(a);
       end.getWorldPosition(b);
-      const height = (a.y + b.y) * 0.5;
+      disk.position.lerpVectors(a, b, 0.56);
+      const hit = terrain ? below(disk.position) : null;
+      const height = (a.y + b.y) * 0.5 - (hit?.y ?? 0);
       disk.visible = height < 0.125;
       if (!disk.visible) continue;
-      disk.position.lerpVectors(a, b, 0.56).setY(0.0005);
-      disk.rotation.y = Math.atan2(b.x - a.x, b.z - a.z);
+      disk.position.y = (hit?.y ?? 0) + 0.0005;
+      disk.quaternion.setFromUnitVectors(up, hit?.normal ?? up);
+      disk.rotateY(Math.atan2(b.x - a.x, b.z - a.z));
       disk.scale.set((i ? 0.043 : 0.16) + height, 1, i ? 0.174 : 0.275);
       disk.material.uniforms.amount.value = (i ? 0.51 : 0.8) * clamp(1 - (height - 0.014) / 0.11, 0, 1);
     }
@@ -437,6 +530,7 @@ function handShade(scene) {
 export function createWorld(scene) {
   const random = seeded(497);
   const u = {
+    course: { value: false },
     noiseMap: { value: textureNoise(random) },
     wind: { value: new T.Vector2() },
     scroll: { value: new T.Vector2() },
@@ -474,18 +568,25 @@ export function createWorld(scene) {
     u.wind.value.set(s.wind.x, s.wind.z);
     u.scroll.value.set(s.windTravel.x, s.windTravel.z);
     u.center.value.set(focus.x, focus.z);
+    u.course.value = s.terrain;
     updateMeadow(focus);
     shade.position.copy(focus);
-    shade.position.y = 0.003;
+    const base = s.terrain ? below(focus) : null;
+    shade.position.y = (base?.y ?? 0) + 0.003;
+    shade.quaternion.setFromUnitVectors(up, base?.normal ?? up);
+    shade.visible = base?.id !== 'log' && !rig.ground.doll;
     shade.material.uniforms.amount.value = 0.52;
-    hands.forEach((draw, i) => draw(rig.hands[i]));
+    hands.forEach((draw, i) => draw(rig.hands[i], s.terrain));
     feet.forEach((disk, i) => {
       const f = rig.feet[i];
       disk.position.copy(f.ankle.getWorldPosition(new V())).addScaledVector(dir(f.footYaw), 0.04);
-      disk.position.y = 0.004;
+      const hit = s.terrain ? below(disk.position) : null;
+      const height = disk.position.y - (hit?.y ?? 0);
+      disk.position.y = (hit?.y ?? 0) + 0.004;
       disk.scale.set(0.36, 1, 0.54);
-      disk.rotation.y = f.footYaw;
-      disk.material.uniforms.amount.value = clamp(0.89 - (f.goal.y - 0.11) * 4, 0, 0.89);
+      disk.quaternion.setFromUnitVectors(up, hit?.normal ?? up);
+      disk.rotateY(f.footYaw ?? 0);
+      disk.material.uniforms.amount.value = clamp(0.89 - (height - 0.11) * 4, 0, 0.89);
     });
   };
 }

@@ -5,6 +5,8 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { Quaternion, Vector3 } from 'three';
 import { Simulation, scenarios, STEP, HEIGHT } from '../simulation.js';
 import { Rig } from '../rig.js';
+import { withTerrain } from '../motion.js';
+import { below, surfaceAt, up } from '../terrain.js';
 import { airflow, gustSpeed } from '../forces.js';
 import physics from './physics.mjs';
 
@@ -22,7 +24,11 @@ async function loadRig() {
   scene.buffers[0].uri = 'data:application/octet-stream;base64,' + glb.subarray(end + 8).toString('base64');
   globalThis.ProgressEvent ??= class {};
   const model = await new GLTFLoader().parseAsync(JSON.stringify(scene), '');
-  return new Rig(model.scene, JSON.parse(read('../motion/accad.json')), physics);
+  return new Rig(
+    model.scene,
+    withTerrain(JSON.parse(read('../motion/accad.json')), JSON.parse(read('../motion/terrain.json'))),
+    physics
+  );
 }
 const rig = await loadRig();
 const mesh = rig.mesh,
@@ -34,6 +40,40 @@ for (let i = 0; i < mesh.geometry.attributes.position.count; i++) {
 assert.ok(soleVertices.length > 100, 'Boot samples unavailable');
 const limits = { slip: HEIGHT * 0.01, penetration: HEIGHT * 0.005 };
 const stats = { slip: 0, penetration: 0, frames: 0 };
+const boots = rig.feet.map((f) =>
+  soleVertices.filter((i) => Math.sign(mesh.geometry.attributes.position.getX(i)) === f.sign)
+);
+const tread = { gap: 0, drift: 0 };
+
+// Check each deformed outsole independently. A correct ankle transform can
+// hide a moving heel, and the lower foot can mask a floating upper one.
+function checkTread(s, previous, between = false) {
+  for (const [i, foot] of rig.feet.entries()) {
+    if (between && (!foot.currentPlant || foot.previousPlant?.patch !== foot.patch)) continue;
+    const old = previous[i];
+    if (!foot.planted || s.fall) {
+      previous[i] = null;
+      continue;
+    }
+    let gap = Infinity;
+    const sole = boots[i].map((k) => {
+      const p = mesh.getVertexPosition(k, new Vector3()).applyMatrix4(mesh.matrixWorld);
+      gap = Math.min(gap, p.y - below(p, 0.23).y);
+      return p;
+    });
+    tread.gap = Math.max(tread.gap, Math.abs(gap));
+    assert.ok(gap > -0.001 && gap < 0.001, s.mode + ' separate sole height at ' + s.time + ': ' + gap);
+    if (foot.pitch !== 0 || (between && foot.previousPlant.orientation.angleTo(foot.orientation) > 1e-6)) {
+      previous[i] = null;
+      continue;
+    }
+    if (old && old.patch === foot.patch) {
+      for (let k = 0; k < sole.length; k++)
+        tread.drift = Math.max(tread.drift, old.sole[k].distanceTo(sole[k]));
+      assert.ok(tread.drift < 0.001, s.mode + ' moving tread at ' + s.time + ': ' + tread.drift);
+    } else previous[i] = { patch: foot.patch, sole };
+  }
+}
 // Measure the deformed character itself. A horizontal wrist-to-finger
 // vector alone cannot distinguish a flat palm from an edge-on hand.
 const point = (bone) => bone.getWorldPosition(new Vector3());
@@ -59,12 +99,15 @@ function checkPalms(samples) {
   for (const [i, hand] of rig.hands.entries()) {
     if (hand.support < 0.99999) continue;
     const { palm, normal } = hands[i];
-    assert.ok(normal().y < -0.98, hand.side + ' hand bearing weight on its edge');
+    const n = hand.surface?.normal ?? up;
+    assert.ok(normal().dot(n) < -0.98, hand.side + ' hand bearing weight on its edge');
     let floor = Infinity;
-    for (const index of palm)
-      floor = Math.min(floor, mesh.getVertexPosition(index, v).applyMatrix4(mesh.matrixWorld).y);
+    for (const index of palm) {
+      mesh.getVertexPosition(index, v).applyMatrix4(mesh.matrixWorld);
+      floor = Math.min(floor, v.y - (hand.surface ? below(v).y : 0));
+    }
     assert.ok(floor >= -0.002 && floor < 0.015, hand.side + ' palm height ' + floor);
-    const wrist = point(hand.wrist).setY(0);
+    const wrist = point(hand.wrist).projectOnPlane(n);
     const anchor = samples[i];
     if (anchor.length) assert.ok(anchor[0].distanceTo(wrist) < 0.003, 'Palm slid under load');
     anchor.push(wrist);
@@ -80,12 +123,15 @@ function inspect(s) {
     assert.ok(s.body.heights.every(Number.isFinite));
     if (stats.frames % 10 === 0) {
       let floor = Infinity;
-      for (let i = 0; i < mesh.geometry.attributes.position.count; i++)
-        floor = Math.min(floor, mesh.getVertexPosition(i, v).applyMatrix4(mesh.matrixWorld).y);
+      for (let i = 0; i < mesh.geometry.attributes.position.count; i++) {
+        mesh.getVertexPosition(i, v).applyMatrix4(mesh.matrixWorld);
+        floor = Math.min(floor, v.y - (s.terrain ? below(v, 0.19).y : 0));
+      }
       assert.ok(floor > -limits.penetration, 'Body penetrated floor at ' + s.time + ': ' + floor);
       // The first impact can be followed by a bounce. Only enforce contact
       // while the solver reports support or the get-up is bearing weight.
-      if (s.fall.contacts.length || s.fall.rise) assert.ok(floor < 0.01, 'Body floating on contact');
+      if (s.fall.rise || (s.terrain ? rig.ground.doll?.supports.size : s.fall.contacts.length))
+        assert.ok(floor < 0.01, 'Body floating on contact');
     }
   }
   for (const foot of rig.feet) {
@@ -95,16 +141,25 @@ function inspect(s) {
     const contact = new Vector3(0, -0.0685 * HEIGHT, z)
       .applyQuaternion(q)
       .add(foot.ankle.getWorldPosition(new Vector3()));
-    const expected = foot.anchor
-      .clone()
-      .add(new Vector3(Math.sin(foot.footYaw) * z, 0, Math.cos(foot.footYaw) * z));
-    const slip = contact.distanceTo(expected);
+    const roll = new Vector3(Math.sin(foot.footYaw) * z, 0, Math.cos(foot.footYaw) * z);
+    if (s.terrain) {
+      assert.ok(foot.patch?.points.length >= 3, 'A boot was supported in empty space');
+      roll.applyQuaternion(new Quaternion().setFromUnitVectors(up, foot.patch.normal));
+    }
+    const expected = foot.anchor.clone().add(roll);
+    // The terrain solve seats the rounded tread along the patch normal.
+    // Check drift in the tangent plane and measure height on the actual mesh.
+    const delta = contact.sub(expected);
+    const slip = (s.terrain ? delta.projectOnPlane(foot.patch.normal) : delta).length();
+    if (s.terrain) assert.ok(slip < 0.001, s.mode + ' sliding pivot at ' + s.time + ': ' + slip);
     assert.ok(slip < limits.slip, s.mode + ' anchor error at ' + s.time + ': ' + slip);
     stats.slip = Math.max(stats.slip, slip);
   }
   let y = Infinity;
-  for (const i of soleVertices)
-    y = Math.min(y, mesh.getVertexPosition(i, v).applyMatrix4(mesh.matrixWorld).y);
+  for (const i of soleVertices) {
+    mesh.getVertexPosition(i, v).applyMatrix4(mesh.matrixWorld);
+    y = Math.min(y, v.y - (s.terrain ? below(v, 0.23).y : 0));
+  }
   assert.ok(y >= -limits.penetration, s.mode + ' floor penetration at ' + s.time + ': ' + y);
   stats.penetration = Math.max(stats.penetration, -y);
 }
@@ -113,6 +168,16 @@ function replay(name, fps, measure = false) {
   rig.reset();
   const s = new Simulation(name);
   const events = [];
+  const surfaces = new Set(),
+    clips = new Set(),
+    palms = [[], []];
+  let priorFeet;
+  const planted = [],
+    loaded = new Set();
+  let lateral;
+  let low = Infinity,
+    high = -Infinity,
+    stopped = false;
   let previous = '',
     accumulator = 0;
   let flight = false;
@@ -123,6 +188,35 @@ function replay(name, fps, measure = false) {
       s.advance();
       rig.evaluate(s);
       if (measure) inspect(s);
+      if (s.terrain) {
+        if (measure) {
+          if (['log', 'steps', 'meadow'].includes(name)) {
+            rig.interpolate(0.5);
+            checkTread(s, planted, true);
+            rig.interpolate(1);
+          }
+          checkTread(s, planted);
+        }
+        if (name === 'log' && s.position.z > 0.8 && s.position.z < 4.7) {
+          const x = s.body.com.x - s.position.x;
+          if (lateral != null) assert.ok(Math.abs(x - lateral) < 0.009, 'Abrupt weight transfer on log');
+          lateral = x;
+          for (const f of rig.feet) if (f.planted && f.load > 0.9 && x * f.sign > 0.019) loaded.add(f.sign);
+        }
+        const ankles = rig.feet.map((f) => point(f.ankle));
+        if (priorFeet && !s.fall) {
+          for (const [i, p] of ankles.entries())
+            assert.ok(p.distanceTo(priorFeet[i]) < 0.2, name + ' abrupt boot jump at ' + s.time);
+        }
+        priorFeet = s.fall ? null : ankles;
+        if (s.terrainClip) clips.add(s.terrainClip);
+        for (const foot of rig.feet) if (foot.planted) surfaces.add(foot.patch.id);
+        if (measure && s.fall?.rise) checkPalms(palms);
+        low = Math.min(low, s.position.y);
+        high = Math.max(high, s.position.y);
+        if (s.braking > 0.95 && s.speed < 0.08 && s.position.z < 3 && s.position.z > 2.25 && !s.fall)
+          stopped = true;
+      }
       const event = [s.gait, ...s.support, s.fall?.reflex, s.fall?.firstBrace, s.savedStep?.side].join('/');
       if (event !== previous) events.push([s.time, event]);
       previous = event;
@@ -135,6 +229,28 @@ function replay(name, fps, measure = false) {
     rig.interpolate(Math.max(0, accumulator) / STEP);
   }
   if (name === 'calm') assert.ok(flight, 'Missing running flight');
+  if (s.terrain) {
+    const fell = events.some(([, e]) => e.startsWith('Down'));
+    assert.equal(fell, ['logwind', 'edge'].includes(name), name + ' wrong fall outcome');
+    assert.ok(!s.fall && s.steering === 1, name + ' never recovered');
+    if (fell && measure)
+      assert.ok(
+        palms.every((h) => h.length >= 3),
+        name + ' missing planted palms'
+      );
+    if (name === 'log' || name === 'logwind') assert.ok(surfaces.has('log') && clips.has('beam'));
+    if (name === 'log') {
+      assert.ok(s.position.z > 5.7 && Math.abs(s.position.x) < 0.12);
+      assert.equal(loaded.size, 2, 'Expected load to alternate across the log');
+    }
+    if (name === 'logwind') assert.ok(low < -0.45 && Math.abs(s.position.x) > 0.21);
+    if (name === 'edge') assert.ok(stopped && high - low > 1 && s.position.z > 3);
+    if (name === 'meadow') assert.ok(high - low > 0.7 && clips.has('rough'));
+    if (name === 'steps') {
+      assert.ok(['stoneA', 'stoneB', 'shelf'].every((id) => surfaces.has(id)));
+      assert.ok(clips.has('stepL') && clips.has('stepR'));
+    }
+  }
   if (name === 'crosswind') assert.ok(events.some(([, e]) => e.startsWith('Stumbling')));
   if (name === 'reflexes') {
     const early = events.filter(([t]) => t < 7.5).map(([, e]) => e);
@@ -177,6 +293,221 @@ function manual(angle, speed, pace, ticks = 360) {
   }
   return s;
 }
+
+// Control the starting pose, then use ordinary player commands. This also
+// exercises terrain retained after changing from a scenario to manual play.
+function atRest(course, x, z, ticks = 90) {
+  rig.reset();
+  const s = new Simulation('manual', course);
+  s.position.set(x, surfaceAt(x, z).y, z);
+  s.floor = s.position.y;
+  for (let i = 0; i < ticks; i++) {
+    s.advance({ pace: 0, yaw: 0 });
+    rig.evaluate(s);
+    assert.ok(!s.fall);
+  }
+  return s;
+}
+assert.equal(surfaceAt(0, 2.7).id, 'log');
+assert.equal(surfaceAt(0, 2.7, -0.4).id, 'meadow');
+assert.equal(surfaceAt(0, 2.7, -0.4, -0.5), null);
+const broad = atRest('steps', -5, 13);
+const drag = airflow(broad, new Vector3(12, 0, 0));
+const raised = atRest('edge', 7.4, 1);
+const higher = airflow(raised, new Vector3(12, 0, 0));
+assert.ok(drag.force.distanceTo(higher.force) < 1e-6 && Math.abs(drag.height - higher.height) < 1e-6);
+function crossGust(s) {
+  s.gust(90);
+  let down = false,
+    stumbled = false,
+    peak = 0;
+  for (let i = 0; i < 480; i++) {
+    s.advance({ pace: 0, yaw: 0 });
+    rig.evaluate(s);
+    peak = Math.max(peak, s.windSpeed);
+    down ||= s.gait === 'Down';
+    stumbled ||= s.gait === 'Stumbling';
+  }
+  assert.equal(peak, 26);
+  assert.ok(!s.fall && s.steering > 0.999);
+  return { down, stumbled };
+}
+assert.deepEqual(crossGust(atRest('steps', -5, 13)), { down: false, stumbled: true });
+assert.ok(crossGust(atRest('log', 0, 2.66)).down);
+const overrun = atRest('edge', 7.4, 2.88);
+overrun.velocity.z = 3.45;
+overrun.speed = overrun.velocity.length();
+let landed = false;
+for (let i = 0; i < 520; i++) {
+  overrun.advance({ pace: i < 14 ? 2 : 0, yaw: 0 });
+  rig.evaluate(overrun);
+  landed ||= overrun.gait === 'Down' && overrun.position.y < 0.05;
+}
+assert.ok(landed && !overrun.fall && !overrun.windSpeed, 'A late stop should carry momentum over the edge');
+console.log('Layered surfaces, elevation-independent drag, matched crosswind and calm overrun passed.');
+
+const crossing = new Simulation('log');
+rig.reset();
+for (let i = 0; i < 300; i++) {
+  crossing.advance();
+  rig.evaluate(crossing);
+}
+const crossingPosition = crossing.position.clone();
+crossing.mode = 'manual';
+for (let i = 0; i < 90; i++) {
+  crossing.advance({ pace: 1, yaw: 0.19 });
+  rig.evaluate(crossing);
+  if (i === 0) assert.ok(crossing.position.distanceTo(crossingPosition) < 0.02);
+  assert.ok(!crossing.fall && Math.abs(crossing.position.x) < 0.12);
+}
+assert.ok(crossing.position.z > crossingPosition.z + 0.65);
+
+const interrupted = new Simulation('logwind');
+rig.reset();
+let interruptions = 0;
+// Allow for a second tumble, a full prone rise and the 0.6 s return of
+// steering. Finish only after the second recovery actually completes.
+for (let i = 0; i < 16 * 60; i++) {
+  if (!interruptions && interrupted.fall?.rise > 0.48) {
+    interrupted.setWind(15, 100);
+    interrupted.gust();
+    interruptions++;
+  }
+  if (interruptions && interrupted.time > 10.9) interrupted.setWind(0, 100);
+  const state = interrupted.gait;
+  interrupted.advance();
+  rig.evaluate(interrupted);
+  if (interruptions && interrupted.gait === 'Falling' && state === 'Getting up') interruptions++;
+  if (interruptions === 2 && !interrupted.fall && interrupted.steering === 1) break;
+}
+assert.equal(interruptions, 2);
+assert.ok(!interrupted.fall && interrupted.steering === 1);
+console.log('Mid-log manual steering and interrupted hillside recovery passed.');
+
+// Follow the banks lengthwise on both sides of the crossing. Include a
+// route close enough for a boot to catch on the side of the trunk.
+for (const [x, z, sign] of [
+  [0.32, -0.4, 1],
+  [-0.5, 1.8, -1],
+  [0.75, 3.8, 1],
+  [-0.75, 5.9, -1],
+]) {
+  const s = atRest('log', x, z, 25);
+  const planted = [];
+  let low = s.position.y,
+    high = low;
+  for (let i = 0; i < 330 && (s.position.z - z) * sign < 2.1; i++) {
+    s.advance({ pace: 1, yaw: sign === 1 ? 0 : Math.PI });
+    rig.evaluate(s);
+    assert.ok(!s.fall, 'Fell on a walkable bank');
+    checkTread(s, planted);
+    low = Math.min(low, s.position.y);
+    high = Math.max(high, s.position.y);
+  }
+  assert.ok(high - low > 0.77 && (s.position.z - z) * sign >= 2.1, 'Stuck on the bank');
+}
+console.log('Uphill and downhill bank crossings passed.');
+
+// A fresh gust can start another fall. In calm conditions there must
+// be exactly one uninterrupted get-up, even if a limb is trapped.
+function terrainRecovery(angle, course = 'meadow', x = -5, z = -3, obstacle = false) {
+  const s = atRest(course, x, z, 20);
+  s.knockDown(new Vector3(Math.sin(angle), 0, Math.cos(angle)), 2.3);
+  const started = s.time;
+  let prior,
+    dy = 0,
+    peak = 0,
+    locked = 0,
+    assisted = false,
+    offset;
+  const palms = [[], []],
+    anchors = [];
+  for (let i = 0; i < 320; i++) {
+    s.advance();
+    rig.evaluate(s);
+    if (course === 'log' && rig.ground.doll && s.fall.impact !== null) {
+      const current = point(rig.bones.Hips).y - rig.ground.doll.byName.get('Hips').joint.y;
+      if (offset !== undefined)
+        assert.ok(Math.abs(current - offset) < 0.008, 'Log contact jerked the pelvis');
+      offset = current;
+    }
+    if (!prior) {
+      if (!s.fall?.landing) continue;
+      assert.ok(s.time - started <= 2.45, 'Waited too long after falling');
+      assisted = s.fall.assisted;
+      if (obstacle) assert.ok(assisted, 'Expected obstacle recovery');
+      if (obstacle === 'underLog') {
+        const head = point(rig.bones.Head);
+        assert.ok(Math.abs(head.x) < 0.2 && head.y < -0.35, 'Expected head beneath the log');
+      }
+      assert.ok(
+        rig.feet.every((f) => f.patch?.points.length >= 7),
+        'Unsupported stance'
+      );
+    }
+    assert.ok(!rig.ground.doll, 'Restarted ragdoll during recovery');
+    const hip = point(rig.bones.Hips);
+    const knees = rig.feet.map((f) => point(f.knee));
+    const hands = rig.hands.map((h) => point(h.wrist));
+    if (prior) {
+      const step = hip.y - prior.hip.y;
+      peak = Math.max(peak, Math.abs(step));
+      assert.ok(Math.abs(step - dy) < 0.011, 'Sudden change of hip velocity during recovery');
+      dy = step;
+      for (let j = 0; j < knees.length; j++)
+        assert.ok(knees[j].distanceTo(prior.knees[j]) < 0.065, 'Knee flipped during recovery');
+      for (let j = 0; j < hands.length; j++)
+        assert.ok(hands[j].distanceTo(prior.hands[j]) < 0.09, 'Wrist jumped during recovery');
+    }
+    prior = { hip, knees, hands };
+    // At an obstruction the head, hands and knees may temporarily clip.
+    // The final boot contacts still meet the same standard as open ground.
+    if (!assisted) {
+      const floor = rig.ground.floor(false, true);
+      assert.ok(floor >= -0.008 && floor <= 0.01, 'Lost ground support at ' + s.time + ': ' + floor);
+      checkPalms(palms);
+    }
+    for (const [j, foot] of rig.feet.entries()) {
+      if (!foot.currentPlant) continue;
+      anchors[j] ??= point(foot.ankle);
+      locked = Math.max(locked, anchors[j].distanceTo(point(foot.ankle)));
+      let y = Infinity;
+      for (const k of boots[j]) {
+        mesh.getVertexPosition(k, v).applyMatrix4(mesh.matrixWorld);
+        y = Math.min(y, v.y - below(v, 0.23).y);
+      }
+      assert.ok(Math.abs(y) < 0.001, 'Boot lost contact in the crouch: ' + y);
+    }
+    if (!s.fall) break;
+  }
+  assert.ok(!s.fall && anchors[0] && anchors[1] && (assisted || palms.every((p) => p.length > 6)));
+  assert.ok(s.time - started < 5.2, 'Recovery took too long');
+  for (let i = 0; i < 45; i++) {
+    s.advance();
+    rig.evaluate(s);
+    assert.ok(!s.fall, 'Fell again after getting up');
+  }
+  assert.equal(s.steering, 1);
+  assert.ok(peak < 0.018 && locked < 0.001, 'Recovery pop or foot slip');
+  return peak;
+}
+const peakRise = Math.max(
+  ...[0, -1.57, 0.785].map((a) => terrainRecovery(a)),
+  terrainRecovery(1.57, 'steps', -5, 8),
+  // Trapped between stones, rolling off a bevel, wedged below the cliff
+  // and draped over its lip.
+  terrainRecovery(3.14, 'steps', -5, 8, true),
+  terrainRecovery(-1.57, 'steps', -5, 8, true),
+  terrainRecovery(0, 'edge', 7.4, 1.8, true),
+  terrainRecovery(0, 'edge', 7.4, 1.75, true),
+  terrainRecovery(-1.57, 'log', 0.65, 2.7, true),
+  terrainRecovery(-1.571, 'log', 1.26, 2.1, 'underLog')
+);
+console.log(
+  'Hillside, stone, ledge and log recoveries passed. Peak vertical hip travel ' +
+    (peakRise * 1000).toFixed(2) +
+    ' mm per tick.'
+);
 for (const pace of [1, 2]) {
   const calm = manual(0, 0, pace);
   const head = manual(0, 18, pace);
@@ -387,6 +718,13 @@ for (let i = 0; i < 1200; i++) {
   inspect(stress);
 }
 console.log('Directional, standing, reversal and steering tests passed.');
+console.log(
+  'Planted terrain soles: maximum gap ' +
+    (tread.gap * 1000).toFixed(3) +
+    ' mm, flat tread drift ' +
+    (tread.drift * 1000).toFixed(3) +
+    ' mm.'
+);
 console.log(
   stats.frames +
     ' simulated poses checked. Peak contact error ' +

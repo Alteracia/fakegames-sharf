@@ -1,4 +1,5 @@
 import { Vector3, Quaternion, MathUtils, Matrix4 } from 'three';
+import { up, below, clearBend } from './terrain.js';
 
 const { lerp, smoothstep, clamp } = MathUtils;
 const v = () => new Vector3();
@@ -194,6 +195,7 @@ export class Hand {
   }
 
   captureLanding() {
+    this.plant = null;
     this.landedWrist = world(this.wrist);
     this.start = pos(this.wrist);
     this.startElbow = pos(this.elbow);
@@ -251,13 +253,15 @@ export class Hand {
   fall(s, reflexes) {
     this.support = 0;
     const wrist = pos(this.wrist);
+    const ground = s.terrain ? below(wrist) : null;
+    const height = wrist.y - (ground?.y ?? 0);
     const limb = reflexes.limbs[this.sign === 1 ? 0 : 1];
     const shield = smoothstep(-this.sign * reflexes.direction.dot(s.left), 0.34, 0.89);
     const age = reflexes.groundTime === null ? 0 : reflexes.time - reflexes.groundTime;
     const active = 1 - smoothstep(age, 0.055, 0.38);
     const touch = s.fall.contacts.includes(limb.hand.key);
     const reach = active * (1 - shield);
-    const near = 1 - smoothstep(wrist.y, 0.18, 0.56);
+    const near = 1 - smoothstep(height, 0.18, 0.56);
     const brace = reach * near;
     this.brace = lerp(this.brace, brace, 1 - Math.exp(-s.dt * 42));
     if (this.brace > 0.001) {
@@ -271,12 +275,14 @@ export class Hand {
         .normalize();
       // The collision capsule is thicker than the palm. Bring the visible
       // pad onto the same plane while the arm bears the impact.
-      const place = this.brace * (1 - smoothstep(wrist.y, 0.05, 0.14));
+      const place = this.brace * (1 - smoothstep(height, 0.05, 0.14));
       if (place > 0) {
         const pole = pos(this.elbow).sub(pos(this.shoulder)).normalize();
-        this.supportArm(wrist.clone().setY(0.026), pole, place);
+        this.supportArm(wrist.clone().setY((ground?.y ?? 0) + 0.026), pole, place);
       }
-      this.alignPalm(this.palm(aim), this.brace);
+      const palm = this.palm(aim);
+      if (ground) palm.premultiply(between(up, ground.normal));
+      this.alignPalm(palm, this.brace);
     }
     const flat = Math.max(this.brace, touch ? 0.76 : 0);
     this.fingers(s, lerp(0.26, 0.045, reach), lerp(0.27, 0.98, reach), flat);
@@ -285,7 +291,7 @@ export class Hand {
 
   // Two-link solve with a backward, slightly flared elbow pole. This lets
   // the shoulders travel while the whole hand stays fixed on the floor.
-  supportArm(target, pole, weight, swivel) {
+  supportArm(target, pole, weight, swivel, terrain = false) {
     const root = pos(this.shoulder);
     const elbow = pos(this.elbow);
     const wrist = pos(this.wrist);
@@ -306,6 +312,7 @@ export class Hand {
       const angle = Math.atan2(axis.dot(prior.clone().cross(bend)), prior.dot(bend));
       bend.copy(prior).applyAxisAngle(axis, clamp(angle, -swivel, swivel));
     }
+    if (terrain) clearBend(root.clone().addScaledVector(axis, along), axis, height, bend, 0.077, this.sign);
     const goal = axis.clone().multiplyScalar(along).addScaledVector(bend, height);
     const upper = between(elbow.sub(root).normalize(), goal.clone().normalize());
     orient(this.shoulder, upper.multiply(world(this.shoulder)));
@@ -316,17 +323,94 @@ export class Hand {
     orient(this.elbow, lower.multiply(world(this.elbow)));
   }
 
-  rise(s, origin, sit, prep) {
-    const t = s.fall.rise;
-    const plant = sit ? 0.215 : prep * 0.88;
-    const release = sit ? 0.31 : prep + 0.067;
-    const approach = smoothstep(t, 0.025, plant);
-    const ease = 1 - smoothstep(t, release, release + 0.14);
-    const target = origin
+  // Fit the ground at the heel of the palm and at the pads, not at the
+  // wrist joint. Cache the resulting frame until this hand is unloaded.
+  palmPlant(origin, spot, direction, sit) {
+    let best;
+    for (const turn of [0, 0.55, -0.45, 0.95, 1.35]) {
+      const axis = direction.clone().applyAxisAngle(up, turn * this.sign);
+      for (const reach of [0, -0.055, 0.055, -0.11, 0.11, -0.16, 0.16]) {
+        const target = spot.clone().addScaledVector(direction, reach);
+        const fit = this.fitPalm(origin, target, axis, sit);
+        const cost =
+          Math.abs(reach) +
+          Math.abs(turn) * 0.07 +
+          Math.max(0, Math.abs(fit.hit.y - origin.y) - 0.07) +
+          8 * Math.max(0, fit.error - 0.009);
+        if (!best || cost < best.cost) best = { ...fit, cost, axis };
+        if (cost === 0) return best;
+      }
+    }
+    return best;
+  }
+
+  fitPalm(origin, target, direction, sit) {
+    const lateral = new Vector3(direction.z, 0, -direction.x);
+    const pad = (z, x = 0) =>
+      below(target.clone().setY(origin.y).addScaledVector(direction, z).addScaledVector(lateral, x), 0.23);
+    const hit = pad(0.055);
+    const grade = MathUtils.clamp((pad(0.19).y - hit.y) / 0.135, -0.7, 0.7);
+    const cross = MathUtils.clamp((pad(0.098, 0.035).y - pad(0.098, -0.035).y) / 0.07, -0.7, 0.7);
+    hit.normal = up.clone().addScaledVector(direction, -grade).addScaledVector(lateral, -cross).normalize();
+    hit.y -= grade * 0.055;
+    let error = 0;
+    for (const z of [-0.015, 0.05, 0.115, 0.165, 0.205]) {
+      for (const x of [-0.073, 0, 0.073]) {
+        const diff = pad(z, x).y - (hit.y + grade * z + cross * x);
+        error = Math.max(error, Math.abs(diff));
+      }
+    }
+    target.setY(hit.y).addScaledVector(hit.normal, sit ? 0.028 : 0.025);
+    return { hit, target, error };
+  }
+
+  planSupport(s, origin, sit) {
+    const direction = s.forward
+      .clone()
+      .addScaledVector(s.left, this.sign * (sit ? 0.6 : 0.12))
+      .normalize();
+    const spot = origin
       .clone()
       .addScaledVector(s.left, this.sign * (sit ? 0.177 : 0.19) - (sit ? 0 : 0.05))
-      .addScaledVector(s.forward, sit ? -0.163 : 0.254)
+      .addScaledVector(s.forward, sit ? (s.terrain ? -0.095 : -0.163) : 0.254)
       .setY(0.024);
+    if (!s.terrain) return { target: spot, axis: direction };
+    const fit = this.palmPlant(origin, spot, direction, sit);
+    if (fit.error <= 0.042 && Math.abs(fit.hit.y - origin.y) <= 0.21) return fit;
+    // At a split surface use a fixed plane beside the hips. Don't chase
+    // the bevel or reach down a cliff with the supporting arm.
+    return {
+      target: spot.setY(origin.y + (sit ? 0.028 : 0.025)),
+      axis: direction,
+      hit: { y: origin.y, normal: up },
+      error: fit.error,
+      relaxed: true,
+    };
+  }
+
+  rise(s, origin, sit, prep) {
+    const t = s.fall.rise;
+    const plant = sit ? (s.terrain ? 0.172 : 0.215) : prep * 0.88;
+    const release = s.terrain ? (sit ? 0.315 : 0.41) : sit ? 0.31 : prep + 0.067;
+    const approach = smoothstep(t, 0.025, plant);
+    const ease = 1 - smoothstep(t, release, release + 0.14);
+    this.plant ??= this.planSupport(s, origin, sit);
+    const { target, hit, axis: direction } = this.plant;
+    const constrained = s.terrain && !s.fall.assisted;
+    if (hit && constrained && this.plant.ledge == null) {
+      let ledge = below(origin).id !== hit.id ? Math.abs(hit.y - origin.y) : 0;
+      for (let i = 0; i < 12; i++) {
+        const rim = below(
+          target.clone().addScaledVector(direction.clone().applyAxisAngle(up, (i * Math.PI) / 6), 0.25),
+          0.21
+        );
+        if (rim.id !== hit.id) ledge = Math.max(ledge, rim.y - hit.y);
+      }
+      this.plant.ledge = smoothstep(ledge, 0.08, 0.17) * 0.18;
+    }
+    const ledge = this.plant?.ledge ?? 0;
+    const tilt = hit ? between(up, hit.normal) : new Quaternion();
+    this.surface = hit;
     const extension = pos(this.shoulder).distanceTo(target) - this.upperLength - this.lowerLength;
     this.support = approach * ease * (1 - smoothstep(extension, -0.01, 0.115));
     // The push-up clip holds the same extended wrist after lift-off.
@@ -335,19 +419,16 @@ export class Hand {
     this.wrist.quaternion.slerp(this.neutral, 0.81 * unload);
     const flat = approach * (1 - smoothstep(t, release + 0.025, release + 0.16));
     if (t < release + 0.2) {
-      const direction = s.forward
-        .clone()
-        .addScaledVector(s.left, this.sign * (sit ? 0.6 : 0.12))
-        .normalize();
       const pole = s.left
         .clone()
-        .multiplyScalar(this.sign * 0.68)
+        .multiplyScalar(this.sign * (s.terrain ? 1.1 : 0.68))
         .addScaledVector(s.forward, -1)
         .normalize();
+      if (s.terrain) pole.y += 0.55;
       if (t < plant) {
         const path = this.start.clone().lerp(target, approach);
         const lift = Math.sin(approach * Math.PI);
-        path.y += 0.078 * lift;
+        path.y += (0.078 + ledge) * lift;
         // Sweep across the front of the shoulder if the arm was trapped
         // across the body. Passing through that socket would invert the elbow.
         const across = this.sign * this.start.clone().sub(origin).dot(s.left);
@@ -358,18 +439,33 @@ export class Hand {
           .normalize()
           .lerp(pole, smoothstep(approach, 0, 0.76))
           .normalize();
-        this.supportArm(path, bend, 1, s.dt * 13);
+        this.supportArm(path, bend, 1, s.dt * 13, constrained);
         // Take one continuous path from the actual landing, even when the
         // recorded wrist rolls through the opposite direction mid-blend.
         const q = this.approachPalm(direction, approach);
+        if (hit) q.premultiply(new Quaternion().slerp(tilt, approach));
         orient(this.wrist, q);
         this.alignPalm(q, approach);
       } else {
-        if (this.support > 0) this.supportArm(target, pole, this.support, s.dt * 13);
+        if (s.terrain) {
+          // Lift clear before blending into the recorded arm swing. A
+          // wrist in the source clip may be below the local hillside.
+          const free = smoothstep(t, release, release + 0.2);
+          const path = target.clone().lerp(pos(this.wrist), free);
+          const lift = (0.12 + ledge) * Math.sin(Math.PI * free);
+          const ground = constrained ? below(path.clone().setY(hit.y), 0.18) : hit;
+          path.y = Math.max(path.y + lift, lerp(target.y, ground.y + 0.185 + ledge, free));
+          const natural = pos(this.elbow).sub(pos(this.shoulder)).normalize();
+          pole.lerp(natural, smoothstep(free, 0.28, 1)).normalize();
+          this.supportArm(path, pole, 1, s.dt * 9, constrained);
+        } else if (this.support > 0) this.supportArm(target, pole, this.support, s.dt * 13);
         // Peel off the floor from heel to fingertips as weight returns to
         // the feet. Keep the palm facing down until the fingers can clear.
-        const peel = 1 - smoothstep(pos(this.wrist).y, 0.045, 0.255);
-        this.alignPalm(this.palm(direction), Math.max(this.support, peel * ease));
+        const peel = 1 - smoothstep(pos(this.wrist).y - (hit?.y ?? 0) - ledge, hit ? 0.115 : 0.045, 0.255);
+        this.alignPalm(
+          this.palm(direction).premultiply(tilt),
+          s.terrain ? Math.max(this.support, peel) : Math.max(this.support, peel * ease)
+        );
       }
     }
     this.fingers(s, lerp(0.265, 0.045, flat), lerp(0.27, 0.85, flat), flat);

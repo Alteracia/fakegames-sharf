@@ -26,6 +26,9 @@ for (const name of [
   'reflexes.js',
   'world.js',
   'motion/accad.json',
+  'motion/terrain.json',
+  'terrain.js',
+  'traversal.js',
   'README.md',
   'CREDITS.md',
 ])

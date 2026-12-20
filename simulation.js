@@ -1,5 +1,7 @@
 import { Vector3, MathUtils } from 'three';
 import { airflow, gustSpeed, checkBalance } from './forces.js';
+import { surfaceAt, onLog } from './terrain.js';
+import { survey, followGround } from './traversal.js';
 
 export const STEP = 1 / 60;
 export const HEIGHT = 1.62;
@@ -19,6 +21,11 @@ export const scenarios = {
   circle: { name: 'Changing course', length: 18 },
   calm: { name: 'Calm reference', length: 14 },
   reflexes: { name: 'Fall reflexes', length: 14 },
+  meadow: { name: 'Rolling meadow', length: 17, spawn: [-5, -7] },
+  steps: { name: 'Rock steps', length: 13, spawn: [-5, 5.25] },
+  log: { name: 'Log crossing', length: 15, spawn: [0, -1.15] },
+  logwind: { name: 'Log crosswind', length: 14, spawn: [0, -1.15] },
+  edge: { name: 'Cliff edge', length: 13, spawn: [7.4, -1.6] },
   manual: { name: 'Manual control', length: 0 },
 };
 
@@ -34,6 +41,28 @@ export function script(name, t) {
     }
   };
   switch (name) {
+    case 'meadow':
+      cmd.pace = t < 0.45 || t > 15.4 ? 0 : 1;
+      cmd.speed = 3;
+      break;
+    case 'steps':
+      cmd.pace = t < 0.45 || t > 11.6 ? 0 : 1;
+      break;
+    case 'log':
+    case 'logwind':
+      cmd.pace = t < 0.4 || t > (name === 'log' ? 13.2 : 6) ? 0 : 1;
+      if (name === 'logwind') {
+        cmd.angle = 90;
+        cmd.speed = 3 * smoothstep(t, 3, 5) * (1 - smoothstep(t, 6, 8));
+        pulse(5.5, 90);
+      }
+      break;
+    case 'edge':
+      cmd.pace = t < 0.45 || t > 5.3 ? 0 : 2;
+      cmd.angle = 180;
+      cmd.speed = 7 * smoothstep(t, 3, 4) * (1 - smoothstep(t, 5.5, 7));
+      pulse(4.6, 180);
+      break;
     case 'traverse':
       cmd.speed = 12 + 4 * Math.sin(t * 0.66);
       cmd.angle = 18 + 54 * Math.sin(t * 0.42);
@@ -85,10 +114,20 @@ export function script(name, t) {
 }
 
 export class Simulation {
-  constructor(name = 'traverse') {
+  constructor(name = 'traverse', course = name) {
     this.mode = name;
+    this.course = course;
+    const spawn = scenarios[course]?.spawn;
+    this.terrain = !!spawn;
+    this.verticalSpeed = this.narrow = this.rough = this.braking = this.compression = this.steepness = 0;
+    this.floor = 0;
     this.time = 0;
     this.position = vector();
+    if (spawn) {
+      this.position.set(spawn[0], 0, spawn[1]);
+      this.floor = this.position.y = surfaceAt(...spawn).y;
+      this.narrow = onLog(...spawn) ? 1 : 0;
+    }
     this.yaw = 0;
     this.gusts = [];
     this.fall = null;
@@ -187,7 +226,9 @@ export class Simulation {
     if (this.savedStep && this.time - this.savedStep.time > 0.82) this.savedStep = null;
     this.idleTime += dt;
     const cmd =
-      this.mode === 'manual' ? (manual ?? { pace: 0, yaw: this.yaw }) : script(this.mode, this.time);
+      this.mode === 'manual'
+        ? { ...manual, pace: manual?.pace ?? 0, yaw: manual?.yaw ?? this.yaw }
+        : script(this.mode, this.time);
     const base =
       this.override || (cmd.speed === undefined ? { speed: this.baseSpeed, angle: this.baseAngle } : cmd);
     this.baseAngle = base.angle;
@@ -207,6 +248,7 @@ export class Simulation {
     const flow = airflow(this, this.wind);
     this.windForce = flow.force.length();
     this.pressureHeight = flow.height;
+    if (this.terrain && !this.fall) survey(this, cmd);
     checkBalance(this, pulse, flow, steady, dt);
     if (this.fall) {
       this.desired.copy(dir(cmd.yaw)).multiplyScalar(cmd.pace ? 1 : 0);
@@ -269,7 +311,7 @@ export class Simulation {
     this.yaw = wrap(this.yaw + rate * dt);
     this.forward.copy(dir(this.yaw));
     this.left.copy(dir(this.yaw + PI / 2));
-    const basePace = [0, 1.08, 3.48][cmd.pace];
+    const basePace = Math.min([0, 1.08, 3.48][cmd.pace], this.paceLimit ?? Infinity);
     const aligned = clamp(0.24 + 0.76 * Math.cos(error), 0.12, 1);
     const opposing = Math.max(0, -delta.dot(this.forward));
     const targetSpeed =
@@ -277,6 +319,11 @@ export class Simulation {
       (1 - 0.59 * this.recovery) *
       smoothstep(this.control, 0, 1);
     const wish = this.forward.clone().multiplyScalar(targetSpeed);
+    if (this.terrain) {
+      // Remove only the component towards a drop. A player can turn away.
+      if (this.hazard) wish.addScaledVector(this.hazard, -this.braking * Math.max(0, wish.dot(this.hazard)));
+      wish.x += this.correction;
+    }
     if (this.catchDirection) wish.addScaledVector(this.catchDirection, 0.4 * this.recovery);
     const previous = this.velocity.clone();
     const drive = wish.sub(this.velocity).multiplyScalar(requested ? 5.4 : 7.8);
@@ -284,6 +331,14 @@ export class Simulation {
     drive.addScaledVector(this.load, requested ? -1 + 0.33 * this.control : -1);
     // Passive bracing is available before voluntary steering fully returns.
     drive.clampLength(0, (requested ? 7 : 9) * Math.max(this.steering, 1 - this.control));
+    if (this.terrain) {
+      const n = this.contactNormal;
+      const gravity = vector(n.x, n.z).multiplyScalar(9.81 * n.y);
+      drive
+        .sub(gravity)
+        .clampLength(0, 9.81 * this.grip * n.y)
+        .add(gravity);
+    }
     // Running has a shorter contact window. Deliver the stride's ground
     // impulse during that window, leaving flight free of steering forces.
     const duty = clamp(2 * (this.stance ?? 0.59), 0.47, 1);
@@ -292,12 +347,14 @@ export class Simulation {
     if (!requested && !this.recovering && this.velocity.length() < 0.025 && disturbance.length() < 0.18)
       this.velocity.set(0, 0, 0);
     this.position.addScaledVector(this.velocity, dt);
+    if (this.terrain) followGround(this);
     this.accel = approach(this.accel, this.velocity.clone().sub(previous).dot(this.forward) / dt, 7, dt);
     this.speed = this.velocity.length();
     const effort = this.load.length();
     const leanTarget = this.load.clone().multiplyScalar(-0.146 / (1 + 0.09 * effort));
     this.lean.lerp(leanTarget, 1 - Math.exp(-5 * dt));
     this.brace = clamp(effort * 0.19, 0, 1);
+    if (this.terrain && this.braking > 0.97 && this.speed < 0.09) cmd.pace = 0;
     this.motion(cmd, rate, dt);
   }
 
@@ -341,6 +398,8 @@ export class Simulation {
     }
     const cadence = lerp(0.93 + 0.15 * (this.speed - 1), 1.43 + 0.19 * (this.speed - 3.48), this.run);
     this.hz = lerp(clamp(cadence + 0.085 * this.brace, 0.74, 1.78), 1.85, this.recovery);
+    if (this.terrain) this.hz *= 1 - 0.18 * this.narrow - 0.06 * this.rough + 0.46 * this.steepness;
+    if (this.terrain && this.recovering) this.hz = Math.max(this.hz, 1.9);
     // Let the last swinging boot land before the gait clock comes to rest.
     const stopping = this.speed < 0.025 && activity < 0.04 && this.active < 0.34;
     if (stopping && this.phase % 0.5 < 0.06 && this.support.every(Boolean)) this.hz = 0;

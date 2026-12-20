@@ -1,4 +1,4 @@
-"""Build local motion tracks from Ohio State ACCAD Male 1 BVH recordings."""
+"""Build local motion tracks from Ohio State ACCAD and CMU BVH recordings."""
 from pathlib import Path
 import json
 import argparse
@@ -15,10 +15,15 @@ ARCHIVE = BASE / '.work/Male1_bvh.zip'
 MODEL = BASE / 'boy-updated/boy character 3d model.glb'
 
 
-def load_bvh(key):
-    with zipfile.ZipFile(ARCHIVE) as z:
-        name = next(n for n in z.namelist() if f'_{key}_' in n)
-        header, data = z.read(name).decode().replace('\r', '').split('MOTION')
+def load_bvh(key, cmu=False):
+    if cmu:
+        name = key + '.bvh'
+        raw = (BASE / '.work' / name).read_bytes()
+    else:
+        with zipfile.ZipFile(ARCHIVE) as z:
+            name = next(n for n in z.namelist() if f'_{key}_' in n)
+            raw = z.read(name)
+    header, data = raw.decode().replace('\r', '').split('MOTION')
     assert header.count('ROOT') == 1
     _, period, samples = data.strip().split('\n', 2)
     dt = float(period.split(':')[1])
@@ -112,9 +117,20 @@ TAKES = {
 }
 
 
+TERRAIN = {
+    'beam': ('89_06', [2806, 2827, 2862], 'forward'),
+    'rough': ('36_01', [397, 466, 539], 'forward'),
+    'stepL': ('36_01', [100, 195, 323], 'forward'),
+    'stepR': ('36_01', [100, 195, 323], 'forward'),
+}
+
+
 def prepare(label, target_pose):
-    key, marks, mode = TAKES[label]
-    source, _, dt, file = load_bvh(key)
+    cmu = label in TERRAIN
+    key, marks, mode = (TERRAIN if cmu else TAKES)[label]
+    source, _, dt, file = load_bvh(key, cmu)
+    if cmu:
+        assert abs(dt*120-1) < .001 and len(source['Hips']) > marks[-1]
     bind, basis, parent = target_pose
     a, b = marks[0], marks[-1]
     root = source['Hips']
@@ -141,7 +157,20 @@ def prepare(label, target_pose):
     hip = world.apply(sample(root)-root[a]-phase[:,None]*travel)*scale
     hip[:,1] = (sample(root)[:,1] - np.mean(root[a:b,1]))*scale
     hip[:,[0,2]] -= hip[:,[0,2]].mean(axis=0)
-    if mode != 'forward' or label not in ('walk','run'):
+    if cmu:
+        # Remove the overall climb and long acceleration of a transfer.
+        # The runtime handles travel and keeps the actor's small weight shifts.
+        hip[:,1] -= (phase-.5)*travel[1]*scale
+        hip[:,1] = np.clip(hip[:,1], -.045, .045)
+        hip[:,2] = np.clip(hip[:,2], -.04, .04)
+        if label == 'stepR':
+            hip[:,0] *= -1
+            p = {k:v*np.array([-1,1,1]) for k,v in p.items()}
+            for name in list(p):
+                if name.startswith('Left'):
+                    other = 'Right'+name[4:]
+                    p[name], p[other] = p[other], p[name]
+    elif mode != 'forward' or label not in ('walk','run'):
         hip[:,[0,2]] *= 0.12
     hip[:,2] *= 0.52
     if mode=='ground':
@@ -156,7 +185,8 @@ def prepare(label, target_pose):
     if mode=='ground':
         hips = body(side, p['Neck']*0.72 + up*0.28*np.linalg.norm(p['Neck'],axis=1)[:,None])
     # Remove the actor's small yaw bias when walking a straight line.
-    if label in ('walk','run','idle'):
+    loop = label in ('walk','run','idle','rough','beam')
+    if loop:
         align = R.from_euler('y', -0.5*(np.mean(yaw(side))+np.mean(yaw(p['LeftArm']-p['RightArm']))))
         hips, chest = align*hips, align*chest
         p = {k:align.apply(v) for k,v in p.items()}
@@ -206,7 +236,7 @@ def prepare(label, target_pose):
             if seq[i-1] @ seq[i] < 0:
                 seq[i] *= -1
         local[joint] = seq
-    if label in ('walk','run','idle'):
+    if loop:
         # Spread tiny loop closure errors over the seam without changing cadence.
         blend = np.minimum(1,phase*6)**2 * (3-2*np.minimum(1,phase*6))
         for seq in [hip,*local.values()]:
@@ -220,15 +250,22 @@ def prepare(label, target_pose):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
-    if hashlib.sha256(ARCHIVE.read_bytes()).hexdigest() != '1cd26aeac2ee7f20e3c0fe5082e633201bb136a714ae8f684a4f34c4421f4627':
+    parser.add_argument('--terrain', action='store_true', help='Build the CMU terrain tracks')
+    args = parser.parse_args()
+    if not args.terrain and hashlib.sha256(ARCHIVE.read_bytes()).hexdigest() != '1cd26aeac2ee7f20e3c0fe5082e633201bb136a714ae8f684a4f34c4421f4627':
         raise ValueError('Unexpected ACCAD archive. Verify source and frame ranges.')
     target_pose = target()
     bank = {'clips':{}}
-    for label in TAKES:
+    if args.terrain:
+        for key,digest in [
+            ('36_01','e0dc3ff82cc4fc428c80b30c0f57f819d0df9f8100d65c42bd4d38aeea7ed4ce'),
+            ('89_06','d0679e0582379b835b23e5d8a8b3683f3af2300105dbaf61e68ec87580b012a9')]:
+            if hashlib.sha256((BASE / '.work' / (key+'.bvh')).read_bytes()).hexdigest() != digest:
+                raise ValueError('Unexpected CMU capture '+key)
+    for label in (TERRAIN if args.terrain else TAKES):
         joints,clip = prepare(label,target_pose)
         assert bank.setdefault('joints',joints) == joints
         bank['clips'][label] = clip
         print(label,clip['source'],clip['duration'],clip['distance'])
-    output = BASE / 'motion/accad.json'
+    output = BASE / ('motion/terrain.json' if args.terrain else 'motion/accad.json')
     output.write_text(json.dumps(bank,separators=(',',':'),allow_nan=False))
