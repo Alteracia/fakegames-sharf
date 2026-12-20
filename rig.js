@@ -1,6 +1,7 @@
 import { Vector3, Quaternion, Group, Euler } from 'three';
 import { Motion } from './motion.js';
 import { GroundMotion } from './ground.js';
+import { Hand } from './hands.js';
 import { HEIGHT as H, clamp, lerp, dir, smoothstep, vector, wrap } from './simulation.js';
 
 const X = new Vector3(1, 0, 0),
@@ -171,7 +172,8 @@ export class Rig {
     for (const key of bank.joints) if (!bones[key]) throw Error('Missing joint ' + key);
     this.motion = new Motion(bank, bones);
     this.feet = [new Foot(bones, 'Left', 1), new Foot(bones, 'Right', -1)];
-    this.animated = [this.group, ...this.motion.joints];
+    this.hands = ['Left', 'Right'].map((side) => new Hand(bones, side));
+    this.animated = [this.group, ...this.motion.joints, ...this.hands.flatMap((h) => h.joints)];
     this.previous = this.capture();
     this.current = this.capture();
     this.ground = new GroundMotion(this, physics);
@@ -186,6 +188,7 @@ export class Rig {
     this.ground.reset();
     this.initial = true;
     for (const f of this.feet) f.clear();
+    for (const hand of this.hands) hand.reset();
   }
 
   evaluate(s) {
@@ -195,7 +198,10 @@ export class Rig {
     // Euler triple past 90 degrees. Rebuild the entire heading each tick.
     this.group.quaternion.setFromAxisAngle(Y, s.yaw);
     if (s.fall) this.ground.evaluate(s);
-    else this.upright(s);
+    else {
+      this.upright(s);
+      for (const hand of this.hands) hand.swing(s);
+    }
     this.measure(s);
     if (s.fall) {
       // Follow the centre of the moving torso rather than a rotating up axis.

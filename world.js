@@ -405,6 +405,35 @@ function blob(scene) {
   return disk;
 }
 
+// The directional shadow map has a bias wider than a fingertip. Add local
+// contact shading on the actual palm and digits as they meet the floor.
+function handShade(scene) {
+  const disks = Array.from({ length: 6 }, () => blob(scene));
+  const a = new V(),
+    b = new V();
+  return (hand) => {
+    if (hand.wrist.getWorldPosition(a).y > 0.34) {
+      for (const disk of disks) disk.visible = false;
+      return;
+    }
+    for (let i = 0; i < disks.length; i++) {
+      const disk = disks[i];
+      const digit = hand.chains[i - 1];
+      const root = i ? digit[0].bone : hand.wrist;
+      const end = i ? digit[2].end : hand.chains[1][0].bone;
+      root.getWorldPosition(a);
+      end.getWorldPosition(b);
+      const height = (a.y + b.y) * 0.5;
+      disk.visible = height < 0.125;
+      if (!disk.visible) continue;
+      disk.position.lerpVectors(a, b, 0.56).setY(0.0005);
+      disk.rotation.y = Math.atan2(b.x - a.x, b.z - a.z);
+      disk.scale.set((i ? 0.043 : 0.16) + height, 1, i ? 0.174 : 0.275);
+      disk.material.uniforms.amount.value = (i ? 0.51 : 0.8) * clamp(1 - (height - 0.014) / 0.11, 0, 1);
+    }
+  };
+}
+
 export function createWorld(scene) {
   const random = seeded(497);
   const u = {
@@ -434,6 +463,7 @@ export function createWorld(scene) {
   const shade = blob(scene);
   shade.scale.set(1.35, 1, 1.12);
   const feet = [blob(scene), blob(scene)];
+  const hands = [handShade(scene), handShade(scene)];
   return (s, rig, camera) => {
     const focus = rig.group.position;
     dome.position.copy(camera.position);
@@ -448,6 +478,7 @@ export function createWorld(scene) {
     shade.position.copy(focus);
     shade.position.y = 0.003;
     shade.material.uniforms.amount.value = 0.52;
+    hands.forEach((draw, i) => draw(rig.hands[i]));
     feet.forEach((disk, i) => {
       const f = rig.feet[i];
       disk.position.copy(f.ankle.getWorldPosition(new V())).addScaledVector(dir(f.footYaw), 0.04);

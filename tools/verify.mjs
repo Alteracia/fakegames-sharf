@@ -12,7 +12,7 @@ function read(relative) {
   return readFileSync(new URL(relative, import.meta.url));
 }
 async function loadRig() {
-  const glb = read('../../boy-updated/boy character 3d model.glb');
+  const glb = read('../boy-updated/boy character 3d model.glb');
   const end = 20 + glb.readUInt32LE(12);
   const scene = JSON.parse(glb.subarray(20, end));
   // Discard only the materials in the in-memory copy. Node has no image API.
@@ -34,6 +34,42 @@ for (let i = 0; i < mesh.geometry.attributes.position.count; i++) {
 assert.ok(soleVertices.length > 100, 'Boot samples unavailable');
 const limits = { slip: HEIGHT * 0.01, penetration: HEIGHT * 0.005 };
 const stats = { slip: 0, penetration: 0, frames: 0 };
+// Measure the deformed character itself. A horizontal wrist-to-finger
+// vector alone cannot distinguish a flat palm from an edge-on hand.
+const point = (bone) => bone.getWorldPosition(new Vector3());
+const hands = rig.hands.map(({ side, sign, wrist }) => {
+  const bone = (name) => rig.bones[side + 'Hand' + name];
+  const palm = [];
+  for (let i = 0; i < mesh.geometry.attributes.position.count; i++) {
+    const index = mesh.geometry.attributes.skinIndex.getX(i);
+    if (mesh.skeleton.bones[index] === wrist) palm.push(i);
+  }
+  assert.ok(palm.length > 20);
+  const normal = () =>
+    point(bone('Middle1'))
+      .lerp(point(bone('Ring1')), 0.5)
+      .sub(point(wrist))
+      .cross(point(bone('Index1')).sub(point(bone('Pinky1'))))
+      .normalize()
+      .multiplyScalar(sign);
+  return { bone, palm, normal };
+});
+
+function checkPalms(samples) {
+  for (const [i, hand] of rig.hands.entries()) {
+    if (hand.support < 0.99999) continue;
+    const { palm, normal } = hands[i];
+    assert.ok(normal().y < -0.98, hand.side + ' hand bearing weight on its edge');
+    let floor = Infinity;
+    for (const index of palm)
+      floor = Math.min(floor, mesh.getVertexPosition(index, v).applyMatrix4(mesh.matrixWorld).y);
+    assert.ok(floor >= -0.002 && floor < 0.015, hand.side + ' palm height ' + floor);
+    const wrist = point(hand.wrist).setY(0);
+    const anchor = samples[i];
+    if (anchor.length) assert.ok(anchor[0].distanceTo(wrist) < 0.003, 'Palm slid under load');
+    anchor.push(wrist);
+  }
+}
 function inspect(s) {
   stats.frames++;
   assert.ok(Number.isFinite(s.position.length() + s.speed + s.phase));
@@ -191,12 +227,20 @@ for (const onset of [0, 12, 30, 44]) {
 }
 assert.ok(knocked && caught, 'Reversed gusts should depend on foot timing');
 
-// Equal poses, zero ground speed. F = (rho/2) Cd A |u|².
 const rest = manual(0, 0, 0);
+// Equal poses, zero ground speed. F = (rho/2) Cd A |u|².
 const wind = new Vector3(0, 0, -10);
 assert.equal(airflow(rest, wind).force.length() * 4, airflow(rest, wind.multiplyScalar(2)).force.length());
 assert.equal(gustSpeed(0), 26);
 assert.equal(gustSpeed(25), 51);
+const relaxed = rig.hands.flatMap((h) => h.joints.map((j) => [j, j.quaternion.clone()]));
+for (const h of hands) assert.ok(Math.abs(h.normal().x) > 0.9, 'Unnatural resting palm');
+const span = (h) => point(h.bone('Index4')).distanceTo(point(h.bone('Pinky4')));
+const idleWidth = hands.map(span);
+manual(0, 0, 2, 312);
+for (const [joint, open] of relaxed) {
+  assert.ok(joint.quaternion.angleTo(open) > 0.15, 'Inactive ' + joint.name);
+}
 function gustTrial(speed, angle, pace, onset, ticks = 110) {
   const s = manual(angle, speed, pace, onset);
   assert.ok(!s.fall, 'Steady wind alone caused a fall');
@@ -211,6 +255,8 @@ function gustTrial(speed, angle, pace, onset, ticks = 110) {
     impact = false,
     steeringBack = false;
   const reflexes = new Set();
+  const palms = [[], []];
+  let firstBrace;
   let fall;
   for (let i = 0; i < ticks; i++) {
     s.advance({ pace, yaw: 0 });
@@ -220,6 +266,16 @@ function gustTrial(speed, angle, pace, onset, ticks = 110) {
     if (s.fall) {
       fall = s.fall;
       reflexes.add(fall.reflex);
+      if (!firstBrace && fall.firstBrace?.endsWith('Hand')) {
+        firstBrace = fall.firstBrace;
+        const index = firstBrace.startsWith('Left') ? 0 : 1;
+        assert.ok(hands[index].normal().y < -0.75, 'Palm facing away from impact at ' + angle);
+      }
+      if (fall.rise) checkPalms(palms);
+      for (const [j, hand] of rig.hands.entries()) {
+        if (hand.support >= 0.99999)
+          assert.ok(span(hands[j]) > idleWidth[j] + 0.012, 'Fingers failed to spread');
+      }
     }
     if (s.savedStep && !saved) {
       saved = true;
@@ -255,7 +311,13 @@ function gustTrial(speed, angle, pace, onset, ticks = 110) {
     // The head or shoulder can hit first, while the hips are still in flight.
     assert.ok(low < 0.48, 'Body never reached the ground');
   }
-  if (ticks >= 420) assert.ok(steeringBack && !s.fall && s.steering === 1);
+  if (ticks >= 420) {
+    assert.ok(steeringBack && !s.fall && s.steering === 1);
+    assert.ok(
+      palms.every((a) => a.length >= 8),
+      'Missing two-handed support after ' + fall.landing
+    );
+  }
   return { down: impact, saved, support, lift, reflexes, fall };
 }
 const landings = new Set();
@@ -295,6 +357,7 @@ assert.deepEqual([...supports].sort(), [0, 1, 2], 'Missing support states');
 for (const label of ['Front', 'Back', 'Left side', 'Right side'])
   assert.ok(landings.has(label), 'Missing recovery from ' + label);
 console.log('Calm, directional, mid-swing and 36 maximum-wind gust trials passed.');
+console.log('Thumb opposition, finger curl and planted palm orientation, height and drift passed.');
 for (const at of [0.35, 0.65, 0.89]) {
   const s = manual(210, 25, 0, 90);
   s.gust();

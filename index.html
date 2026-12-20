@@ -1,21 +1,213 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#c5c8ca">
-  <title>Sharf · Wind study</title>
-  <link rel="icon" href="data:,">
-  <style>
-    * { box-sizing: border-box }
-    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #c5c8ca }
-    canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; outline: none }
-    canvas:active { cursor: grabbing }
-  </style>
-</head>
-<body>
-  <canvas aria-label="Wind simulation. Drag to orbit and aim the wind. Hold Space to build wind, release to let it fade." tabindex="0"></canvas>
-  <script type="importmap">{"imports":{"three":"./three.module.js","three/addons/":"./addons/"}}</script>
-  <script type="module" src="./main.js"></script>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Windborne · Motion study</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="style.css" />
+    <script src="/addons/libs/ammo.wasm.js"></script>
+    <script type="importmap">
+      { "imports": { "three": "/three.module.js", "three/addons/": "/addons/" } }
+    </script>
+  </head>
+  <body>
+    <canvas
+      id="view"
+      aria-label="Interactive wind and movement study. Drag to orbit, scroll to zoom."
+      tabindex="0"
+    ></canvas>
+    <div class="vignette"></div>
+    <header>
+      <div class="brand">
+        <svg
+          viewBox="0 0 46 36"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="3.1"
+          stroke-linecap="round"
+        >
+          <path
+            d="M3 16C14 17 20 5 29 6C37 7 34 15 29 12M2 23C17 24 24 13 38 18C47 21 41 31 35 26M10 29Q20 29 27 24"
+          /></svg
+        >Windborne
+      </div>
+      <div class="tools">
+        <button
+          class="round"
+          id="inspect"
+          title="Inspect motion (I)"
+          aria-label="Inspect motion"
+          aria-pressed="false"
+          data-icon="inspect"
+        ></button>
+        <button
+          class="round"
+          id="help"
+          title="Controls and credits (?)"
+          aria-label="Controls and credits"
+          data-icon="help"
+        ></button>
+        <button
+          class="round"
+          id="hide"
+          title="Hide interface (H)"
+          aria-label="Hide interface"
+          data-icon="hide"
+        ></button>
+      </div>
+    </header>
+    <aside class="glass" id="windPanel" aria-label="Wind controls">
+      <div class="row heading">
+        <button id="collapse" aria-expanded="true" aria-controls="sliders">
+          <i data-icon="wind"></i>Wind<i data-icon="down"></i>
+        </button>
+        <button id="calm" class="quiet" title="Set wind to zero" aria-label="Set wind to zero">Calm</button>
+      </div>
+      <div id="sliders">
+        <div class="dialRow">
+          <div
+            id="dial"
+            role="slider"
+            tabindex="0"
+            aria-label="Wind source direction clockwise from north"
+            aria-valuemin="0"
+            aria-valuemax="359"
+            aria-valuenow="0"
+          >
+            <svg id="compass" viewBox="0 0 136 136">
+              <g id="ticks"></g>
+              <circle r="39" cx="68" cy="68" fill="none" stroke="currentColor" stroke-opacity=".15" />
+              <g id="needle">
+                <path d="M68 28V94" stroke="currentColor" stroke-width="2.2" />
+                <path d="M68 106 57 84 68 89 79 84Z" fill="currentColor" />
+                <circle cx="68" cy="26" r="4.3" fill="currentColor" />
+              </g>
+            </svg>
+          </div>
+          <div class="readouts">
+            <span class="caption">From</span>
+            <div class="number" id="degrees"></div>
+            <span id="direction"></span>
+          </div>
+        </div>
+        <div class="row">
+          <label for="strength">Speed</label>
+          <div><span class="number" id="speed">12</span> <small>m/s</small></div>
+        </div>
+        <input
+          id="strength"
+          type="range"
+          min="0"
+          max="25"
+          step=".1"
+          value="12"
+          aria-label="Wind speed in metres per second"
+        />
+        <div class="row rangeEnds"><span>0</span><span>25</span></div>
+        <div class="row gustReadout"><span id="gustLabel">Gust adds</span><span id="gustSpeed"></span></div>
+        <button id="gust"><i data-icon="gust"></i>Trigger gust <kbd>G</kbd></button>
+        <button id="restore" hidden>Resume scenario wind</button>
+      </div>
+    </aside>
+    <section id="transport" aria-label="Playback controls">
+      <div class="row">
+        <button
+          class="round"
+          id="play"
+          title="Play or pause (Space)"
+          aria-label="Pause"
+          data-icon="pause"
+        ></button>
+        <div class="chooser">
+          <div class="caption" id="index"></div>
+          <button id="choose" aria-expanded="false" aria-controls="menu">
+            <span id="title"></span><i data-icon="down"></i>
+          </button>
+        </div>
+        <div id="menu" class="glass" hidden></div>
+        <button
+          id="restart"
+          class="mini"
+          title="Restart (R)"
+          aria-label="Restart"
+          data-icon="reset"
+        ></button>
+        <button id="rate" title="Playback speed (T)" aria-label="Playback speed">1×</button>
+      </div>
+      <div class="row timeline">
+        <input
+          id="time"
+          type="range"
+          min="0"
+          step=".0166666667"
+          value="0"
+          aria-label="Scenario position"
+        /><span id="clock"></span>
+      </div>
+    </section>
+    <div id="keys">
+      <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move</span>
+      <span><kbd>Shift</kbd> Run</span>
+      <span><i data-icon="mouse"></i>Orbit</span>
+    </div>
+    <div id="joystick" hidden><div></div></div>
+    <button id="touchRun" class="round" hidden>Run</button>
+    <section class="glass" id="stats" hidden>
+      <div class="caption">Motion inspector</div>
+      <div id="values"></div>
+      <div class="legend"><span>Intent</span><span>Travel</span><span>Wind</span></div>
+      <button id="export">Save motion trace <i data-icon="save"></i></button>
+    </section>
+    <button
+      class="round"
+      id="show"
+      aria-label="Show interface"
+      title="Show interface (H)"
+      data-icon="show"
+      hidden
+    ></button>
+    <dialog id="guide" class="glass">
+      <div class="row heading">
+        Controls<button id="close" class="mini" data-icon="close" aria-label="Close"></button>
+      </div>
+      <p>
+        Pick a scenario at the bottom left, or move to take control. The gold arrow shows where the air is
+        going. Drag its round end to set where it comes from.
+      </p>
+      <dl>
+        <dt>Move · Run</dt>
+        <dd>WASD · Shift</dd>
+        <dt>Orbit · Zoom</dt>
+        <dd>Drag · Scroll</dd>
+        <dt>Trigger a gust</dt>
+        <dd>G</dd>
+        <dt>Pause · Restart</dt>
+        <dd>Space · R</dd>
+        <dt>Slow motion · Step</dt>
+        <dd>T · Period</dd>
+        <dt>Inspector · Hide interface</dt>
+        <dd>I · H</dd>
+        <dt>Right hand · Left hand · Full view</dt>
+        <dd>J</dd>
+      </dl>
+      <p>
+        Gusts add 26 m/s plus the steady speed. Try Fall reflexes at quarter speed. Watch the boy catch
+        himself with a step at 3 seconds, then reach for the ground after the gust at 7.5 seconds.
+      </p>
+      <p>
+        In the inspector, circles mark planted boots and crosses show planned landings. During a fall,
+        gold dots show body parts touching the ground. Save a trace to inspect the last 30 seconds of motion.
+      </p>
+      <small
+        >Motion adapted from the
+        <a href="/CREDITS.md" target="_blank" rel="noopener"
+          >Open Motion Project by ACCAD, The Ohio State University</a
+        >
+        · CC BY 3.0</small
+      >
+    </dialog>
+    <div id="loading" role="status">Preparing motion…</div>
+    <script type="module" src="app.js"></script>
+  </body>
 </html>

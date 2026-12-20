@@ -48,6 +48,8 @@ let camYaw = -0.86,
   framing = 1,
   prior = 0;
 let dirty = true;
+let handView = null,
+  savedView;
 let stick = vector(),
   touchRun = false;
 const compact = matchMedia('(max-width:650px),(max-height:515px)');
@@ -67,6 +69,18 @@ function setPlay(p) {
 function cycleSpeed() {
   rate = rate === 1 ? 0.5 : rate === 0.5 ? 0.25 : 1;
   $('rate').textContent = rate + '×';
+}
+function focusHand(side) {
+  if (!handView) savedView = { camYaw, camPitch, dist };
+  handView = side;
+  if (side) {
+    camYaw = sim.yaw + (side === 'Right' ? -1 : 1) * 1.12;
+    camPitch = 0.2;
+    dist = 3.78;
+  } else {
+    ({ camYaw, camPitch, dist } = savedView);
+  }
+  dirty = true;
 }
 function selectUI() {
   const item = scenarios[sim.mode],
@@ -399,10 +413,12 @@ function input() {
     KeyG: gust,
     KeyT: cycleSpeed,
     KeyI: toggleDebug,
+    KeyJ: () => focusHand(!handView ? 'Right' : handView === 'Right' ? 'Left' : null),
     KeyH: toggleClean,
     Period: advanceFrame,
     Slash: () => $('help').click(),
     Escape: () => {
+      if (handView) focusHand(null);
       if (!$('menu').hidden) $('choose').click();
       if (!$('show').hidden) toggleClean();
     },
@@ -599,9 +615,15 @@ function frame(ms) {
   focus.y = 0.805 - 0.32 * down;
   // Keep the full length of a fallen character visible on a portrait screen.
   const horizontalFit = 0.93 / cam.aspect;
-  const distance = dist * T.MathUtils.lerp(framing, Math.max(framing, horizontalFit), down);
+  let distance = dist * T.MathUtils.lerp(framing, Math.max(framing, horizontalFit), down);
+  if (handView) {
+    const key = handView + 'Hand';
+    rig.bones[key].getWorldPosition(focus);
+    focus.lerp(rig.bones[key + 'Middle1'].getWorldPosition(new T.Vector3()), 0.76);
+    distance = 0.19 * dist * framing;
+  }
   cam.position.copy(focus).addScaledVector(dir(camYaw), Math.cos(camPitch) * distance);
-  cam.position.y += Math.sin(camPitch) * distance + 0.62 * down;
+  cam.position.y += Math.sin(camPitch) * distance + (handView ? 0.18 * distance : 0.62) * down;
   cam.lookAt(focus);
   world(sim, rig, cam);
   inspect();

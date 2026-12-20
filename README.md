@@ -1,16 +1,18 @@
 # Windborne
 
-A separate Three.js study of a character walking, running and recovering balance in changing wind. All playback assets are local. The original project and its launch command remain available.
+A Three.js demo of a character walking, running and recovering balance in changing wind. All playback assets are local.
 
 ## Launch
 
-Run `node wind-demo/server.js` from the repository root and open [the demo](http://127.0.0.1:5174/). Use Node.js 22 or later with the repository’s `three` dependency installed. On a fresh checkout, install the locked package with `npm ci` in the root. The supplied `boy-updated/boy character 3d model.glb` must be present.
+Run `npm start` from the repository root and open [the demo](http://127.0.0.1:5174/). Use Node.js 22 or later. On a fresh checkout, install the locked dependency with `npm ci` first. The supplied `boy-updated/boy character 3d model.glb` must be present.
 
 For a different port in PowerShell, set `$env:WIND_PORT = '5176'` before launching. The server binds to loopback only. Use Ctrl+C to stop it. The browser needs WebAssembly and WebGL 2. Ammo.js and its Bullet WASM binary are served locally from the installed Three.js package.
 
 ## Try it
 
-Open [Fall reflexes](http://127.0.0.1:5174/?scenario=reflexes) on the default port or watch the [recorded preview](preview.mp4), which slows down the second gust. The first gust arrives at 2.9 seconds. Watch the left boot plant and the boy regain his footing. The wind reverses, then a stronger gust at 7.5 seconds pitches him forward. Press **T** twice for quarter speed and **I** to see how he reaches, bends his elbows and lands. Both gusts use the same controller as manual play.
+Open [Fall reflexes](http://127.0.0.1:5174/?scenario=reflexes) on the default port or watch the [recorded preview](preview.mp4). The first gust arrives at 2.9 seconds. Watch the left boot plant and the boy regain his footing. The wind reverses, then a stronger gust at 7.5 seconds pitches him forward. Press **T** twice for quarter speed and **I** to see how he reaches, bends his elbows and lands. Both gusts use the same controller as manual play.
+
+To check the hands, pause **Fall reflexes** near 10.2 seconds. Press **J** to see the right hand, again for the left hand and once more to return to the original view. Drag to orbit and press the period key to step through lift-off. In **Calm reference**, watch the fingers curl as the walk becomes a run near 4 seconds and relax again after 9 seconds.
 
 1. Watch **Ridge walk**. The first side gust arrives about seven seconds in. Orbit with the mouse and watch the boy catch his weight, then return to a run. At 25 seconds another gust knocks him down.
 2. Open the scenario menu at the bottom left. Choose **Into the wind** and watch the high-wind knockdown at 8.5 seconds. Compare the backward fall with the forward fall in **Tailwind stop**. Use **I** to see the physical body parts during the fall. Gold dots identify parts touching the ground. Try **Changing course** for a continuous sweep through all angles.
@@ -30,6 +32,7 @@ Open [Fall reflexes](http://127.0.0.1:5174/?scenario=reflexes) on the default po
 | Restart | R |
 | Seek in a scenario | Drag the timeline. Playback pauses at the selected point. |
 | Inspect motion | I |
+| Cycle through right hand, left hand and full view | J · Esc restores the full view |
 | Hide or show controls | H |
 | Help | ? |
 
@@ -68,6 +71,12 @@ The inspector shows the current reflex and marks ground contacts in gold. In the
 
 The skin is reconstructed from joint rotations with fixed bone lengths. The vertical ground correction checks all skinned vertices to keep the hair, sleeves and boots clear of the surface.
 
+### Hands and wrists
+
+`hands.js` measures each palm from the wrist and four knuckles in the supplied model. During a fall, the leading arm rotates the palm toward the floor and opens the fingers. During recovery, a two-segment arm solve holds each wrist over a fixed spot while the torso moves. The forearm carries the twist. The hand rolls off the floor as weight transfers to the boots.
+
+All five digits on each hand have three animated joints. Grip, finger spread and thumb opposition respond to stride, effort and the stage of a fall. The fingers have separate resting curls and small variations in timing. The thumb swings across the palm as the other fingers close. A supported palm straightens the fingers and moves the thumb out of the way. Bullet still uses one collision shape per hand. The individual fingers use procedural skeletal animation and the same floor correction as the rest of the skin.
+
 **Replay** reconstructs the scenario inputs from the start. Restarting keeps a manual wind override. Scrubbing does not reproduce extra gusts you triggered yourself. Choose a scenario again to restore its original conditions. The inspector exports up to 30 seconds of recent motion as CSV, including foot contacts, steering and the world velocity of the air.
 
 ## How movement works
@@ -81,14 +90,16 @@ The model assumes a 1.62 m character, 42 kg mass, air density of 1.225 kg/m³ an
 
 ## Verify
 
-Run `node wind-demo/tools/verify.mjs` from the root. This loads the same Bullet binary as the browser and checks skinned geometry, boot anchors, drift, lean, running flight, reversal, fall and recovery at simulated render rates of 30, 60 and 120 Hz. It checks a successful saving step, the order of hand and body contacts in four directions, quadratic drag, low-wind sensitivity to direction and foot timing, getting knocked over during recovery, and 36 maximum-wind cases spanning twelve bearings and three movement commands. The tests require recovery from front, back and both side landings. Rendering speed depends on the GPU.
+The hand checks compare the thumb and finger joints at rest and during a run. In each maximum-wind recovery, the tests reconstruct the palm normal from the knuckles, check the height of the palm mesh and measure horizontal movement while the hand supports weight.
+
+Run `node tools/verify.mjs` from the root. This loads the same Bullet binary as the browser and checks skinned geometry, boot anchors, drift, lean, running flight, reversal, fall and recovery at simulated render rates of 30, 60 and 120 Hz. It checks a successful saving step, the order of hand and body contacts in four directions, quadratic drag, low-wind sensitivity to direction and foot timing, getting knocked over during recovery, and 36 maximum-wind cases spanning twelve bearings and three movement commands. The tests require recovery from front, back and both side landings. Rendering speed depends on the GPU.
 
 ## Rebuild the motion bank
 
 The prepared file is included. This optional step needs Python with NumPy and SciPy. It was tested with Python 3.13, NumPy 2.4 and SciPy 1.18.
 
-1. Put the [original ACCAD Male 1 archive](https://accad.osu.edu/sites/accad.osu.edu/files/Male1_bvh.zip) in `wind-demo/.work/Male1_bvh.zip`. Create the directory if needed. Leave the archive zipped.
-2. Run `python wind-demo/tools/prepare.py --walk-only` for the single walk sample or `python wind-demo/tools/prepare.py` for the full bank. The converter verifies the archive hash before using the inspected frame ranges.
+1. Put the [original ACCAD Male 1 archive](https://accad.osu.edu/sites/accad.osu.edu/files/Male1_bvh.zip) in `.work/Male1_bvh.zip`. Create the directory if needed. Leave the archive zipped.
+2. Run `python tools/prepare.py` to rebuild the motion bank. The converter verifies the archive hash before using the inspected frame ranges.
 3. Repeat the verification and compare the calm reference from the front and side.
 
 See [motion credits and license](CREDITS.md) for recording IDs and adaptations.

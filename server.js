@@ -1,29 +1,53 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { extname } from 'node:path';
 
-const publicFiles = new Map([
-  ['/', 'index.html'], ['/index.html', 'index.html'], ['/main.js', 'main.js'],
-  ['/boy.js', 'boy.js'], ['/scarf.js', 'scarf.js'], ['/movement.js', 'movement.js'],
-  ['/stage.js', 'stage.js'],
-  ['/boy.glb', 'boy.glb'],
+const routes = new Map([
+  ['/', 'index.html'],
+  ['/boy.glb', 'boy-updated/boy character 3d model.glb'],
+  ['/three.module.js', 'node_modules/three/build/three.module.js'],
+  ['/three.core.js', 'node_modules/three/build/three.core.js'],
+  ['/addons/libs/ammo.wasm.js', 'node_modules/three/examples/jsm/libs/ammo.wasm.js'],
+  ['/addons/libs/ammo.wasm.wasm', 'node_modules/three/examples/jsm/libs/ammo.wasm.wasm'],
   ['/addons/loaders/GLTFLoader.js', 'node_modules/three/examples/jsm/loaders/GLTFLoader.js'],
   ['/addons/utils/BufferGeometryUtils.js', 'node_modules/three/examples/jsm/utils/BufferGeometryUtils.js'],
-  ['/three.module.js', 'node_modules/three/build/three.module.js'],
-  ['/three.core.js', 'node_modules/three/build/three.core.js']
 ]);
-const port = Number(process.env.PORT || 5173);
+for (const name of [
+  'index.html',
+  'app.js',
+  'style.css',
+  'rig.js',
+  'hands.js',
+  'motion.js',
+  'simulation.js',
+  'forces.js',
+  'ground.js',
+  'ragdoll.js',
+  'reflexes.js',
+  'world.js',
+  'motion/accad.json',
+  'README.md',
+  'CREDITS.md',
+])
+  routes.set('/' + name, name);
+const types = {
+  '.glb': 'model/gltf-binary',
+  '.wasm': 'application/wasm',
+  '.html': 'text/html',
+  '.js': 'text/javascript',
+  '.json': 'application/json',
+  '.css': 'text/css',
+  '.md': 'text/plain',
+};
+const port = Number(process.env.WIND_PORT || 5174);
 createServer(async (req, res) => {
-  const file = publicFiles.get(new URL(req.url, 'http://localhost').pathname);
-  if (!file) return res.writeHead(404).end();
+  const path = routes.get(req.url.split('?')[0]);
+  if (!path) return res.writeHead(404).end();
   try {
-    const data = await readFile(fileURLToPath(new URL(file, import.meta.url)));
-    res.writeHead(200, {
-      'Content-Type': file.endsWith('.glb') ? 'model/gltf-binary' :
-        file.endsWith('.html') ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8',
-      'Cache-Control': 'no-cache'
-    }).end(data);
+    const data = await readFile(new URL(path, import.meta.url));
+    res.writeHead(200, { 'Content-Type': types[extname(path)], 'Cache-Control': 'no-cache' });
+    res.end(data);
   } catch {
-    res.writeHead(500).end('Could not read the requested file.');
+    res.writeHead(404).end('Missing demo asset: ' + path);
   }
-}).listen(port, '127.0.0.1', () => console.log('Sharf is running at http://127.0.0.1:' + port));
+}).listen(port, '127.0.0.1', () => console.log('Wind study at http://127.0.0.1:' + port));

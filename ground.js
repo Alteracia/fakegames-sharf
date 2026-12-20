@@ -19,7 +19,8 @@ function floorQuery(mesh) {
   const rows = new Float64Array(4 * bones.length);
   const weights = skinWeight.array,
     indices = skinIndex.array;
-  return () => {
+  const arm = bones.map((b) => /Arm|Hand/.test(b.name));
+  return (bodyOnly = false) => {
     base.multiplyMatrices(mesh.matrixWorld, mesh.bindMatrixInverse);
     for (let i = 0; i < bones.length; i++) {
       mat.multiplyMatrices(base, bones[i].matrixWorld).multiply(boneInverses[i]).multiply(mesh.bindMatrix);
@@ -27,6 +28,7 @@ function floorQuery(mesh) {
     }
     let floor = Infinity;
     for (let i = 0; i < position.count; i++) {
+      if (bodyOnly && arm[indices[i * 4]]) continue;
       const x = position.getX(i),
         y = position.getY(i),
         z = position.getZ(i);
@@ -109,10 +111,10 @@ export class GroundMotion {
 
   // Collision solids are deliberately simpler than the rendered hands, hair
   // and clothes. Correct the small residual at the skinned surface for display.
-  ground(weight = 1, grounded = true) {
+  ground(weight = 1, grounded = true, bodyOnly = false) {
     const rig = this.rig;
     rig.group.updateMatrixWorld(true);
-    const correction = weight * 0.003 - this.floor();
+    const correction = weight * 0.003 - this.floor(bodyOnly);
     rig.bones.Hips.position.y += (grounded ? correction : Math.max(0, correction)) / HEIGHT;
     rig.group.updateMatrixWorld(true);
   }
@@ -146,6 +148,8 @@ export class GroundMotion {
     b.Hips.quaternion.copy(orientation(b.Hips.parent).invert()).multiply(hips);
     this.landed = this.joints.map((j) => j.quaternion.clone());
     this.translation = new Vector3();
+    this.riseOrigin = s.position.clone();
+    for (const hand of rig.hands) hand.captureLanding();
     this.seated = seated;
     this.duration = this.sit ? 2.15 : f.landing === 'Front' ? 2.25 : 2.58;
     this.doll.dispose();
@@ -234,6 +238,9 @@ export class GroundMotion {
   recover(s) {
     const rig = this.rig,
       f = s.fall;
+    // Limb clearance samples fingertips. Restore the last physics tick
+    // before sampling them so a draw between ticks cannot change a replay.
+    rig.interpolate(1);
     f.rise = Math.min(1, f.rise + s.dt / this.duration);
     const t = f.rise;
     const side = f.landing.endsWith('side');
@@ -277,7 +284,12 @@ export class GroundMotion {
     }
     s.gait = 'Getting up';
     f.clip = this.sit && t < 0.56 ? 'sitUp' : clipTime > 0.62 ? 'standUp' : 'pushUp';
-    this.ground(1 - settle);
+    // Locate the floor from the supporting body before placing the hands.
+    // Otherwise an edge-on hand could lift the entire root during the solve.
+    if (t < 0.6) this.ground(1, true, true);
+    for (const hand of rig.hands) hand.rise(s, this.riseOrigin, this.sit, prep);
+    const support = Math.min(...rig.hands.map((hand) => hand.support));
+    this.ground((1 - settle) * (1 - 0.85 * support));
     if (t >= 1) {
       s.fall = null;
       s.control = 0;
@@ -291,6 +303,7 @@ export class GroundMotion {
     if (!this.doll) return this.recover(s);
     this.doll.step(s);
     this.doll.pose(this.rig);
+    for (const hand of this.rig.hands) hand.fall(s, this.doll.reflexes);
     this.ground(1, f.contacts.length > 0);
     if (f.saved && f.impact === null && !f.braceTime) {
       this.saveStep(s);

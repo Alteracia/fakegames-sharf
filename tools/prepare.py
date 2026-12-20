@@ -12,7 +12,7 @@ from scipy.ndimage import gaussian_filter1d
 
 BASE = Path(__file__).resolve().parents[1]
 ARCHIVE = BASE / '.work/Male1_bvh.zip'
-MODEL = BASE.parent / 'boy-updated/boy character 3d model.glb'
+MODEL = BASE / 'boy-updated/boy character 3d model.glb'
 
 
 def load_bvh(key):
@@ -220,8 +220,7 @@ def prepare(label, target_pose):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--walk-only',action='store_true')
-    args = parser.parse_args()
+    parser.parse_args()
     if hashlib.sha256(ARCHIVE.read_bytes()).hexdigest() != '1cd26aeac2ee7f20e3c0fe5082e633201bb136a714ae8f684a4f34c4421f4627':
         raise ValueError('Unexpected ACCAD archive. Verify source and frame ranges.')
     target_pose = target()
@@ -231,7 +230,5 @@ if __name__ == '__main__':
         assert bank.setdefault('joints',joints) == joints
         bank['clips'][label] = clip
         print(label,clip['source'],clip['duration'],clip['distance'])
-        if args.walk_only:
-            break
-    output = BASE / ('.work/walk.json' if args.walk_only else 'motion/accad.json')
+    output = BASE / 'motion/accad.json'
     output.write_text(json.dumps(bank,separators=(',',':'),allow_nan=False))
