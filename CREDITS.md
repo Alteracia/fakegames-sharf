@@ -2,7 +2,7 @@
 
 **Base motion capture** comes from the [Open Motion Project by ACCAD, The Ohio State University](https://accad.osu.edu/research/motion-lab/mocap-system-and-data). The original recordings are available in the [Male 1 BVH collection](https://accad.osu.edu/sites/accad.osu.edu/files/Male1_bvh.zip) under the [Creative Commons Attribution 3.0 Unported license](https://creativecommons.org/licenses/by/3.0/).
 
-The adapted clips in `motion/accad.json` and the movement in `preview.mp4` use the following recordings. The exact filenames and source frame numbers are stored alongside each clip.
+The adapted clips in `motion/accad.json` use the following recordings. The exact filenames and source frame numbers are stored alongside each clip.
 
 | Use | Recording IDs |
 | --- | --- |

@@ -3,17 +3,19 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { Quaternion, Vector3 } from 'three';
-import { Simulation, scenarios, STEP, HEIGHT } from '../simulation.js';
+import { STEP, HEIGHT } from '../simulation.js';
+import { Simulation, scenarios } from './scenarios.mjs';
 import { Rig } from '../rig.js';
 import { withTerrain } from '../motion.js';
 import { below, surfaceAt, up } from '../terrain.js';
 import { airflow, gustSpeed } from '../forces.js';
 import physics from './physics.mjs';
+import { WindCharacter } from '../index.js';
 
 function read(relative) {
   return readFileSync(new URL(relative, import.meta.url));
 }
-async function loadRig() {
+async function loadRig(testAPI = false) {
   const glb = read('../boy-updated/boy character 3d model.glb');
   const end = 20 + glb.readUInt32LE(12);
   const scene = JSON.parse(glb.subarray(20, end));
@@ -24,12 +26,28 @@ async function loadRig() {
   scene.buffers[0].uri = 'data:application/octet-stream;base64,' + glb.subarray(end + 8).toString('base64');
   globalThis.ProgressEvent ??= class {};
   const model = await new GLTFLoader().parseAsync(JSON.stringify(scene), '');
+  if (testAPI) return new WindCharacter({
+    model: model.scene, physics, spawn: [-5, -7],
+    motion: JSON.parse(read('../motion/accad.json')),
+    terrainMotion: JSON.parse(read('../motion/terrain.json')),
+  });
   return new Rig(
     model.scene,
     withTerrain(JSON.parse(read('../motion/accad.json')), JSON.parse(read('../motion/terrain.json'))),
     physics
   );
 }
+const actor = await loadRig(true);
+const intent = { pace: 1, yaw: 0 };
+for (let i = 0; i < 90; i++) {
+  actor.step({ intent, wind: { speed: 4, angle: 90 }, gust: i === 89 });
+  actor.interpolate(0.5);
+}
+assert.ok(actor.state.position.z > -6.5 && actor.state.wind.x > 3.9);
+assert.ok(actor.step({ intent }).wind.x > 4);
+assert.throws(() => actor.step({ intent: { pace: 3 } }), RangeError);
+actor.dispose();
+console.log('Public wind and movement controls passed.');
 const rig = await loadRig();
 const mesh = rig.mesh,
   v = new Vector3(),
