@@ -11,10 +11,18 @@ const routes = new Map([
   ['/addons/libs/ammo.wasm.wasm', 'node_modules/three/examples/jsm/libs/ammo.wasm.wasm'],
   ['/addons/loaders/GLTFLoader.js', 'node_modules/three/examples/jsm/loaders/GLTFLoader.js'],
   ['/addons/utils/BufferGeometryUtils.js', 'node_modules/three/examples/jsm/utils/BufferGeometryUtils.js'],
+  ['/addons/controls/OrbitControls.js', 'node_modules/three/examples/jsm/controls/OrbitControls.js'],
 ]);
 for (const name of [
   'index.html',
   'app.js',
+  'environment-app.js',
+  'environment-wind.js',
+  'environment-model.js',
+  'environment-physics.js',
+  'environment-scene.js',
+  'environment-landscape.js',
+  'environment.css',
   'style.css',
   'rig.js',
   'hands.js',

@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "test": "node tools/verify.mjs"
+    "test": "node tools/verify.mjs && node tools/verify-environment.mjs",
+    "test:environment": "node tools/verify-environment.mjs"
   },
   "dependencies": { "three": "0.180.0" }
 }

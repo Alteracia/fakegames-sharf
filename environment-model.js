@@ -1,0 +1,314 @@
+import { Vector3, MathUtils } from 'three';
+import { Wind, sampleWind, obstacle, pose, firstContact, stepChime } from './environment-wind.js';
+import { DebrisWorld } from './environment-physics.js';
+
+const v = (x = 0, y = 0, z = 0) => new Vector3(x, y, z);
+const up = v(0, 1, 0);
+const { clamp } = MathUtils;
+export const STEP = 1 / 60;
+
+export function randomStream(seed) {
+  return (a = 0, b = 1) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return a + ((b - a) * seed) / 4294967296;
+  };
+}
+
+export function thermal(fuel = false, burning = false) {
+  return { fuel, burning, wetness: 0, heat: burning ? 1 : 0, water: 0, fire: 0 };
+}
+
+// Heat and moisture are normalized. Accumulate contacts first, then resolve
+// cooling and evaporation once per tick, independent of particle ordering.
+export function exchange(s, dt) {
+  const was = s.burning;
+  const water = s.water;
+  s.wetness = Math.min(1, s.wetness + water);
+  s.heat = clamp(s.heat + s.fire - water * 1.7 + (s.burning ? 0.45 : -0.085) * dt, 0, 1.35);
+  const evaporated = Math.min(s.wetness, (0.018 + s.heat * 0.43 + s.fire * 3) * dt);
+  s.wetness -= evaporated;
+  s.heat = Math.max(0, s.heat - evaporated * 0.55);
+  if (s.burning && (s.wetness > 0.4 || s.heat < 0.38)) s.burning = false;
+  if (s.fuel && !s.burning && s.heat >= 0.8 && s.wetness < 0.08) s.burning = true;
+  s.fire = s.water = 0;
+  return was === s.burning ? null : s.burning ? 'ignited' : 'extinguished';
+}
+
+function remember(box) {
+  box.previous.copy(box.center);
+  box.prevInverse.copy(box.inverse);
+}
+
+export class Environment {
+  constructor(Ammo, speed = 12, bearing = 0) {
+    this.wind = new Wind(speed, bearing);
+    this.time = 0;
+    this.tick = 0;
+    this.random = randomStream(339);
+    this.particles = [];
+    this.events = [];
+    this.solids = [];
+    this.byId = new Map();
+    const make = (id, x, y, z, w, h, d, fuel = false) => {
+      const box = Object.assign(obstacle(v(x, y, z), v(w, h, d)), { id, ...thermal(fuel) });
+      this.solids.push(box);
+      this.byId.set(id, box);
+      return box;
+    };
+    make('High wall', -1.6, 1, 0.4, 5.5, 2, 0.28);
+    make('Low wall', -5, 0.5, -2.5, 3.1, 1, 0.28);
+    make('Rock', -4.9, 0.2, 1.6, 0.65, 0.4, 0.55);
+    this.gate = Object.assign(make('Gate', 3.875, 1, 2.4, 2.45, 1.65, 0.14, true), {
+      theta: 0,
+      velocity: 0,
+      stress: 0,
+      detached: false,
+    });
+    for (const x of [2.52, 5.23]) make('Post ' + x, x, 1.05, 2.4, 0.2, 2.1, 0.2, true);
+    this.trees = [];
+    for (const [id, x, z, height, old] of [
+      ['Old tree', -6.7, -5.7, 3.85, true],
+      ['Oak', 2.45, -5.6, 4.35, false],
+    ]) {
+      const cut = old ? height * 0.51 : 0;
+      const trunk = make(id, x, (height + cut) / 2, z, 0.49, height - cut, 0.49, true);
+      if (old) make('Stump', x, cut / 2, z, 0.52, cut, 0.52, true);
+      const crown = make(id + ' canopy', x, height, z, 2.12, 1.74, 2.0, true);
+      const tree = {
+        id,
+        old,
+        height,
+        base: v(x, cut, z),
+        trunk,
+        crown,
+        state: 'standing',
+        sway: v(),
+        velocity: v(),
+        load: 0,
+        leaves: 0,
+      };
+      trunk.owner = crown.owner = tree;
+      this.trees.push(tree);
+    }
+    this.cloth = make('Banner', -6.2, 2.01, 3.7, 2.2, 1.42, 0.09, true);
+    this.cloth.enabled = false; // Permeable fabric catches the wind.
+    this.cloth.bend = v();
+    this.cloth.velocity = v();
+    make('Chime post', 5.75, 1.92, -2, 0.16, 3.84, 0.16, true);
+    this.chime = {
+      center: v(7.1, 2.55, -2),
+      x: 0,
+      z: 0,
+      vx: 0,
+      vz: 0,
+      tubes: Array.from({ length: 5 }, () => ({ x: 0, z: 0, vx: 0, vz: 0, lastStrike: -5 })),
+    };
+    this.camp = make('Hearth', -1.95, 0.16, 5.5, 1.1, 0.32, 1.1, true);
+    Object.assign(this.camp, thermal(true, true));
+    this.crates = [
+      make('East crate', -0.25, 0.53, 5.5, 0.9, 1.06, 0.9, true),
+      make('West crate', 1, 0.53, 5.5, 0.9, 1.06, 0.9, true),
+    ];
+    this.fountain = make('Fountain', 0.4, 0.19, 7.85, 1.8, 0.38, 1.8);
+    this.jet = v(0.4, 1.02, 7.85);
+    this.physics = new DebrisWorld(Ammo, this.solids);
+    this.forces = (box) => this.local(box.center, box.owner || box);
+  }
+  local(point, ignore = null, out) {
+    return sampleWind(point, this.wind.velocity, this.solids, ignore, out);
+  }
+  emit(type, box, details = {}) {
+    this.events.push({ tick: this.tick, type, id: box.id, ...details });
+  }
+  particle(type, pos, vel, life, owner = null) {
+    if (this.particles.length >= 650) return;
+    this.particles.push({
+      type,
+      pos,
+      prev: pos.clone(),
+      vel,
+      life,
+      maxLife: life,
+      owner,
+      spin: this.random(0, 6.28),
+    });
+  }
+  updateGate() {
+    const gate = this.gate;
+    if (gate.detached) return;
+    const normal = v(0, 0, 1).applyQuaternion(gate.rotation);
+    let load = 0,
+      torque = 0;
+    const average = v();
+    for (const sx of [-0.7, 0, 0.7])
+      for (const sy of [-0.65, 0.65]) {
+        const point = gate.center.clone().addScaledVector(gate.axes[0], sx).addScaledVector(gate.axes[1], sy);
+        const wind = this.local(point, gate);
+        const speed = wind.dot(normal);
+        const force = (0.61 * speed * Math.abs(speed) * 2.45 * 1.65) / 6;
+        torque -= force * (1 + sx) * 1.225;
+        load += Math.abs(force);
+        average.addScaledVector(wind, 1 / 6);
+      }
+    gate.velocity += (torque / 560 - gate.theta * 1.4 - gate.velocity * 2.35) * STEP;
+    // The latch post stops the panel at closed. Reversing the wind can
+    // press it against this stop or overload the hinges from the other side.
+    gate.theta = clamp(gate.theta + gate.velocity * STEP, 0, 1.47);
+    if (gate.theta <= 0 || gate.theta >= 1.47) gate.velocity = 0;
+    gate.rotation.setFromAxisAngle(up, gate.theta);
+    pose(gate);
+    gate.center.set(2.65, 1, 2.4).add(gate.axes[0]);
+    this.physics.follow(gate);
+    gate.stress = Math.max(0, gate.stress + (load - 2090) * STEP);
+    if (gate.stress > 260) {
+      gate.detached = true;
+      this.physics.release(gate, average, null, gate.velocity);
+      this.emit('torn free', gate);
+    }
+  }
+  updateTree(tree) {
+    if (tree.state !== 'standing') return;
+    const { trunk, crown, base } = tree;
+    const flow = v();
+    for (const sx of [-0.65, 0.65])
+      for (const sy of [-0.55, 0.55])
+        flow.addScaledVector(
+          this.local(
+            crown.center.clone().addScaledVector(crown.axes[0], sx).addScaledVector(crown.axes[1], sy),
+            tree
+          ),
+          0.25
+        );
+    const speed = flow.length();
+    const bend = flow
+      .clone()
+      .multiplyScalar(speed * 0.00019)
+      .clampLength(0, 0.28);
+    tree.velocity.addScaledVector(bend.sub(tree.sway), 19 * STEP).multiplyScalar(0.925);
+    tree.sway.addScaledVector(tree.velocity, STEP);
+    trunk.rotation.setFromUnitVectors(up, up.clone().add(tree.sway).normalize());
+    pose(trunk);
+    trunk.center.copy(base).add(trunk.axes[1]);
+    crown.center.copy(trunk.center).add(trunk.axes[1]);
+    crown.rotation.copy(trunk.rotation);
+    pose(crown);
+    this.physics.follow(crown);
+    this.physics.follow(trunk);
+    tree.leaves += Math.max(0, speed - 8) * STEP * 1.95;
+    while (tree.leaves >= 1) {
+      tree.leaves--;
+      const r = this.random;
+      const pos = crown.center.clone().add(v(r(-1, 1), r(-0.6, 0.9), r(-1, 1)));
+      this.particle(
+        'leaf',
+        pos,
+        flow
+          .clone()
+          .multiplyScalar(0.22)
+          .add(v(r(-1, 1), r(-1, 1), r(-1, 1))),
+        r(3.2, 6),
+        crown
+      );
+    }
+    tree.load = Math.max(0, tree.load + (speed ** 2 - (tree.old ? 28 : 35) ** 2) * STEP);
+    if (tree.load > (tree.old ? 160 : 325)) {
+      tree.state = tree.old ? 'snapped' : 'uprooted';
+      this.physics.release(trunk, flow, crown);
+      this.emit(tree.state, trunk);
+    }
+  }
+  updateHanging() {
+    const cloth = this.cloth;
+    const target = this.local(cloth.center).multiplyScalar(0.045).clampLength(0, 1.25);
+    cloth.velocity.addScaledVector(target.sub(cloth.bend), 36 * STEP).multiplyScalar(0.9);
+    cloth.bend.addScaledVector(cloth.velocity, STEP);
+    const flow = this.local(this.chime.center);
+    // A broad sail wanders across the flow, transferring motion to several tubes.
+    const sway = 0.72 * Math.sin(this.time * 3.1) + 0.21 * Math.sin(this.time * 5.7);
+    flow.applyAxisAngle(up, sway);
+    for (const strike of stepChime(this.chime, flow, STEP, this.time)) {
+      this.chime.last = strike.index;
+      this.emit('strike', { id: 'Chime' }, strike);
+    }
+  }
+  flamePoint(box) {
+    // Flames rise from the fuel bed or from the sides of burning objects.
+    const exposed = box === this.camp ? 0.5 : box === this.gate ? 0.17 : 0.015;
+    return box.center.clone().addScaledVector(up, box.height * exposed);
+  }
+  updateParticles() {
+    const r = this.random;
+    for (let i = 0; i < 2; i++) {
+      const vel = v(r(-1.45, 1.45), r(1.7, 3.8), r(-1.1, 1.1));
+      this.particle('water', this.jet.clone(), vel, 1.8, this.fountain);
+    }
+    if (this.tick % 2 === 0)
+      for (const box of this.solids)
+        if (box.burning) {
+          const pos = this.flamePoint(box).add(v(r(-0.18, 0.18), r(0, 0.15), r(-0.18, 0.18)));
+          this.particle('fire', pos, v(r(-0.4, 0.4), r(0.35, 1.25), r(-0.4, 0.4)), r(0.52, 1.04), box);
+        }
+    const flow = v();
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i],
+        { pos, vel, type, owner } = p;
+      if (p.falling) {
+        vel.y = Math.max(-1.6, vel.y - 2.7 * STEP);
+        pos.y += vel.y * STEP;
+        p.spin += 2 * STEP;
+        if (pos.y <= 0.03) this.particles.splice(i, 1);
+        continue;
+      }
+      p.prev.copy(pos);
+      this.local(pos, owner, flow);
+      const leaf = type === 'leaf',
+        water = type === 'water';
+      const follow = water ? 3.5 : leaf ? 2 : 5.5;
+      const drag = leaf ? 0.62 : water ? 0.39 : 0.49;
+      vel.x += (flow.x * drag - vel.x) * STEP * follow;
+      vel.z += (flow.z * drag - vel.z) * STEP * follow;
+      vel.y +=
+        (flow.y * drag * follow + (water ? -9.81 : leaf ? -1.5 - vel.y * 1.35 : 1.35 - vel.y * 0.9)) * STEP;
+      pos.addScaledVector(vel, STEP);
+      p.life -= STEP;
+      p.spin += STEP * (leaf ? 6 : 3);
+      // A detached leaf can emerge from a permeable canopy, but must
+      // still collide with surfaces on the far side.
+      const contact = firstContact(p.prev, pos, this.solids, owner);
+      if (contact) {
+        const { hit, time } = contact;
+        pos.lerpVectors(p.prev, pos, time);
+        if (water) hit.water += 0.075;
+        if (type === 'fire') hit.fire += 0.076;
+        if (leaf && pos.y < hit.center.y + hit.height / 2 - 0.02) {
+          // A leaf that hits a wall loses its forward speed and slides down.
+          pos.addScaledVector(vel.normalize(), -0.025);
+          vel.set(0, -0.25, 0);
+          p.falling = true;
+        } else p.life = 0;
+      }
+      if (p.life <= 0 || pos.y < 0.012 || pos.length() > 34) this.particles.splice(i, 1);
+    }
+    for (const box of this.solids) {
+      const before = box.wetness;
+      const change = exchange(box, STEP);
+      if (change) this.emit(change, box);
+      if (before < 0.24 && box.wetness >= 0.24) this.emit('wet', box);
+    }
+  }
+  step() {
+    this.events.length = 0;
+    this.time = ++this.tick * STEP;
+    this.wind.advance(STEP);
+    for (const b of this.solids) remember(b);
+    this.updateGate();
+    for (const t of this.trees) this.updateTree(t);
+    this.physics.step(STEP, this.forces);
+    this.updateHanging();
+    this.updateParticles();
+    return this.events;
+  }
+  dispose() {
+    this.physics.dispose();
+  }
+}

@@ -1,0 +1,552 @@
+import * as T from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { Environment, STEP } from './environment-model.js';
+import { gustSpeed } from './environment-wind.js';
+import { createScene } from './environment-scene.js';
+
+const $ = (id) => document.getElementById(id);
+const canvas = $('view');
+const icons = {
+  play: 'M7 4L20 12 7 20Z',
+  pause: 'M8 5V19M16 5V19',
+  step: 'M6 5L16 12 6 19ZM19 5V19',
+  reset: 'M4 10a8.3 8.3 0 1 1 1.8 8M4 4v6h6',
+  focus: 'M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0',
+  audio: 'M3 9H7L12 5V19L7 15H3ZM15 9Q18 12 15 15M18 5Q25 12 18 19',
+  mute: 'M3 9H7L12 5V19L7 15H3ZM16 9L22 15M22 9L16 15',
+  down: 'M5 9L12 16 19 9',
+  home: 'M3 11L12 3 21 11M5 10V21H19V10M10 21V14H14V21',
+  wind: 'M2 8H13C21 8 14 -1 11 4 M5 12H20C25 12 22 5 20 8M2 16H13C20 16 14 24 11 20',
+  layers: 'M2 8L12 3 22 8 12 13ZM2 12L12 17 22 12M2 16L12 21 22 16',
+};
+function icon(element, name) {
+  element.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + icons[name] + '"/></svg>';
+}
+for (const el of document.querySelectorAll('[data-icon]')) icon(el, el.dataset.icon);
+const renderer = new T.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.65));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = T.PCFSoftShadowMap;
+renderer.toneMapping = T.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.01;
+
+const Ammo = await window.Ammo({ locateFile: (name) => '/addons/libs/' + name });
+let sim = new Environment(Ammo);
+const { scene, picks, draw } = createScene(sim);
+const camera = new T.PerspectiveCamera(43, 1, 0.045, 240);
+camera.rotation.order = 'YXZ';
+const controls = new OrbitControls(camera, canvas);
+controls.minDistance = 0.72;
+controls.maxDistance = 42;
+controls.maxPolarAngle = Math.PI * 0.495;
+controls.enablePan = false;
+controls.enabled = false;
+const keys = new Set(),
+  ray = new T.Raycaster(),
+  mouse = new T.Vector2();
+let focus = '',
+  automaticView = true,
+  playing = true,
+  rate = 1,
+  accumulator = 0;
+let dragging,
+  audio,
+  sound = true,
+  lastStatus,
+  pointerMoved = false;
+const oscillators = new Set();
+function status(text) {
+  $('status').textContent = text;
+  $('status').hidden = false;
+  clearTimeout(lastStatus);
+  lastStatus = setTimeout(() => ($('status').hidden = true), 3500);
+}
+function hints() {
+  $('hints').innerHTML = focus
+    ? '<span>Drag to orbit</span><span>Scroll to zoom</span><span><kbd>Esc</kbd> Free flight</span>'
+    : '<span><kbd>W A S D</kbd> Fly</span><span>Drag to look</span><span>Click to focus</span>';
+}
+function setMode(id) {
+  focus = id;
+  $('focus').value = id;
+  $('reading').hidden = !focus;
+  controls.enabled = !!focus;
+  automaticView = false;
+  $('hover').hidden = true;
+  hints();
+}
+const vec = (x, y, z) => new T.Vector3(x, y, z);
+function layout() {
+  camera.aspect = innerWidth / innerHeight;
+  camera.fov = T.MathUtils.clamp(43 / camera.aspect, 43, 64);
+  const panel = $('windPanel');
+  const reserve = panel.hidden || innerWidth < 740 || $('hud').hidden ? 0 : panel.offsetWidth;
+  camera.setViewOffset(innerWidth, innerHeight, reserve * 0.49, 0, innerWidth, innerHeight);
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight, false);
+  if (automaticView) overview();
+}
+function overview() {
+  setMode('');
+  automaticView = true;
+  const usable =
+    innerWidth -
+    ($('windPanel').hidden || $('hud').hidden || innerWidth < 740 ? 0 : $('windPanel').offsetWidth);
+  const factor =
+    (Math.max(1, (1.18 * innerHeight) / usable) * Math.tan((43 * Math.PI) / 360)) /
+    Math.tan((camera.fov * Math.PI) / 360);
+  camera.position.set(-8.5, 14.4, 18.3).multiplyScalar(factor);
+  camera.lookAt(-0.25, 1.1, 0.56);
+}
+function target() {
+  if (focus === 'Chime') return sim.chime.center;
+  return sim.byId.get(focus).center;
+}
+function select(id) {
+  if (id === 'home') return overview();
+  setMode(id);
+  if (!id) return;
+  const offset = {
+    'High wall': [7, 5.2, -4.75],
+    'Low wall': [-5, 2.85, -1.62],
+    Rock: [1.65, 1.84, 1.1],
+    'Old tree': [-6, 3, 7],
+    Oak: [4, 3.5, 7],
+    Banner: [2, 1.2, 4.7],
+    Gate: [3.25, 2.1, 5],
+    Chime: [1.23, 0.42, 3.95],
+    Fountain: [4.8, 3.75, 3.9],
+    Hearth: [-1.4, 4.55, 7.4],
+    'West crate': [1.45, 3.2, 5.6],
+    'East crate': [1.45, 3.2, 5.6],
+  }[id];
+  controls.target.copy(target());
+  camera.position
+    .copy(target())
+    .add(
+      vec(...offset).multiplyScalar(
+        Math.max(
+          1,
+          ((0.96 / camera.aspect) * Math.tan((43 * Math.PI) / 360)) / Math.tan((camera.fov * Math.PI) / 360)
+        )
+      )
+    );
+  controls.update();
+}
+function updateCamera(dt) {
+  const dir = vec(0, 0, 0);
+  camera.getWorldDirection(dir);
+  const x = Number(keys.has('KeyD')) - Number(keys.has('KeyA'));
+  const z = Number(keys.has('KeyW')) - Number(keys.has('KeyS'));
+  const y = Number(keys.has('KeyE')) - Number(keys.has('KeyQ'));
+  if (x || y || z) {
+    if (focus) setMode('');
+    automaticView = false;
+    const movement = dir.clone().multiplyScalar(z).addScaledVector(dir.cross(camera.up).normalize(), x);
+    movement.y += y;
+    camera.position.addScaledVector(movement.normalize(), dt * (keys.has('ShiftLeft') ? 11 : 4.6));
+  }
+  if (focus) {
+    const object = target();
+    camera.position.add(object).sub(controls.target);
+    controls.target.copy(object);
+    controls.update();
+    const part = sim.byId.get(focus);
+    const speed = sim
+      .local(object, part?.owner || part)
+      .length()
+      .toFixed(1);
+    let readout = speed + ' m/s local wind';
+    if (focus.endsWith('wall')) {
+      const downwind = wind.velocity.clone().normalize();
+      const depth = Math.min(part.half.x / Math.abs(downwind.x), part.half.z / Math.abs(downwind.z));
+      const behind = part.center.clone().addScaledVector(downwind, Number.isFinite(depth) ? depth + 0.62 : 0);
+      readout = 'Behind the wall';
+      for (const height of [0.5, 1.6]) {
+        behind.y = height;
+        readout += '\n' + height.toFixed(1) + ' m   ·   ' + sim.local(behind).length().toFixed(1) + ' m/s';
+      }
+    }
+    if (focus === 'Chime' && sim.chime.last !== undefined)
+      readout += '\nLast strike · ' + ['B5', 'A5', 'G5', 'E5', 'D5'][sim.chime.last];
+    if (part?.fuel)
+      readout +=
+        '\n' +
+        (part.burning ? 'Burning' : part.wetness > 0.08 ? 'Wet' : 'Dry') +
+        '  ·  ' +
+        Math.round(part.wetness * 100) +
+        '% wet';
+    if (focus === 'Gate')
+      readout +=
+        '\n' + (part.detached ? 'Detached' : Math.round((Math.abs(part.theta) * 180) / Math.PI) + '° open');
+    if (focus === 'Oak' || focus === 'Old tree')
+      readout += '\n' + sim.trees.find((t) => t.id === focus).state;
+    if ($('reading').textContent !== readout) $('reading').textContent = readout;
+  }
+  camera.position.y = T.MathUtils.clamp(camera.position.y, 0.26, 58);
+  camera.position.x = T.MathUtils.clamp(camera.position.x, -47, 47);
+  camera.position.z = T.MathUtils.clamp(camera.position.z, -72, 72);
+}
+function pick() {
+  ray.setFromCamera(mouse, camera);
+  const hit = ray.intersectObjects(picks, true)[0];
+  if (!hit) return '';
+  let g = hit.object;
+  while (!g.userData.id) g = g.parent;
+  return g.userData.id
+    .replace(' canopy', '')
+    .replace('Chime post', 'Chime')
+    .replace(/^Post .*/, 'Gate')
+    .replace('Stump', 'Old tree');
+}
+function point(e) {
+  mouse.set((e.clientX / innerWidth) * 2 - 1, 1 - (e.clientY / innerHeight) * 2);
+}
+canvas.addEventListener('pointerdown', (e) => {
+  if (!e.isPrimary) return;
+  canvas.setPointerCapture(e.pointerId);
+  dragging = { x: e.clientX, y: e.clientY, yaw: camera.rotation.y, pitch: camera.rotation.x };
+  $('hover').hidden = true;
+  pointerMoved = false;
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!e.isPrimary) return;
+  point(e);
+  if (!dragging) {
+    const name = pick();
+    $('hover').hidden = !name;
+    $('hover').textContent = name;
+    $('hover').style.left = Math.min(e.clientX + 13, innerWidth - 110) + 'px';
+    $('hover').style.top = Math.max(e.clientY - 36, 4) + 'px';
+    canvas.style.cursor = name ? 'pointer' : 'grab';
+    return;
+  }
+  const dx = e.clientX - dragging.x,
+    dy = e.clientY - dragging.y;
+  if (Math.hypot(dx, dy) > 4) pointerMoved = true;
+  if (!focus && pointerMoved) {
+    automaticView = false;
+    camera.rotation.set(
+      T.MathUtils.clamp(dragging.pitch - dy * 0.004, -1.51, 1.51),
+      dragging.yaw - dx * 0.004,
+      0,
+      'YXZ'
+    );
+  }
+});
+canvas.addEventListener('pointerup', (e) => {
+  if (!e.isPrimary) return;
+  if (dragging && !pointerMoved && e.button === 0) {
+    point(e);
+    const id = pick();
+    if (id) select(id);
+  }
+  dragging = null;
+});
+canvas.addEventListener('pointercancel', () => (dragging = null));
+canvas.addEventListener('pointerleave', () => ($('hover').hidden = true));
+canvas.addEventListener(
+  'wheel',
+  (e) => {
+    if (!focus) {
+      automaticView = false;
+      camera.position.addScaledVector(camera.getWorldDirection(vec()), -Math.sign(e.deltaY) * 1.12);
+    }
+  },
+  { passive: true }
+);
+$('focus').onchange = (e) => {
+  select(e.target.value);
+  e.target.blur();
+};
+$('home').onclick = overview;
+$('panelSwitch').onclick = () => {
+  const panel = $('windPanel');
+  panel.hidden = !panel.hidden;
+  $('panelSwitch').setAttribute('aria-expanded', !panel.hidden);
+  layout();
+};
+
+function unlockAudio() {
+  if (!sound) return;
+  try {
+    audio ??= new AudioContext();
+    if (audio.state === 'suspended') audio.resume();
+  } catch {}
+}
+function silence() {
+  for (const node of oscillators) node.stop();
+  oscillators.clear();
+}
+function ring(i, strength) {
+  if (!sound || !audio || audio.state !== 'running') return;
+  const time = audio.currentTime,
+    notes = [987.77, 880, 783.99, 659.25, 587.33];
+  for (const [multiple, amount] of [
+    [1, 1],
+    [2.76, 0.2],
+    [5.4, 0.08],
+  ]) {
+    const osc = audio.createOscillator(),
+      gain = audio.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = notes[i] * multiple;
+    gain.gain.setValueAtTime(0.0001, time);
+    gain.gain.exponentialRampToValueAtTime(Math.min(0.07, 0.025 + strength * 0.025) * amount, time + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, time + 1.6);
+    osc.connect(gain);
+    gain.connect(audio.destination);
+    oscillators.add(osc);
+    osc.onended = () => oscillators.delete(osc);
+    osc.start(time);
+    osc.stop(time + 1.65);
+  }
+}
+
+$('audio').onclick = () => {
+  sound = !sound;
+  $('audio').setAttribute('aria-pressed', String(sound));
+  icon($('audio'), sound ? 'audio' : 'mute');
+  if (sound) unlockAudio();
+  else silence();
+};
+let wind = sim.wind;
+function updateUI() {
+  const deg = wind.bearing;
+  $('degrees').textContent = deg + '°';
+  $('needle').setAttribute('transform', 'rotate(' + deg + ' 68 68)');
+  $('direction').textContent = [
+    'North',
+    'North east',
+    'East',
+    'South east',
+    'South',
+    'South west',
+    'West',
+    'North west',
+  ][Math.round(deg / 45) % 8];
+  $('dial').setAttribute('aria-valuenow', deg);
+  $('speed').textContent = wind.speed.toFixed(1);
+  const gusting = wind.age < Infinity;
+  $('gustLabel').textContent = gusting ? 'Wind now' : 'Gust adds';
+  $('gustSpeed').textContent =
+    (gusting ? wind.velocity.length().toFixed(1) : '+' + gustSpeed(wind.speed).toFixed(1)) + ' m/s';
+}
+function setPlaying(value) {
+  playing = value;
+  icon($('play'), playing ? 'pause' : 'play');
+  $('play').setAttribute('aria-label', playing ? 'Pause' : 'Play');
+}
+function changeWind(value) {
+  wind.bearing = (value + 360) % 360;
+  wind.advance(0);
+  updateUI();
+}
+function reset() {
+  const id = focus,
+    oldTarget = id && target().clone();
+  sim.dispose();
+  silence();
+  sim = new Environment(Ammo, wind.speed, wind.bearing);
+  wind = sim.wind;
+  if (id) {
+    camera.position.add(target()).sub(oldTarget);
+    controls.target.copy(target());
+  }
+  accumulator = 0;
+  setPlaying(true);
+  updateUI();
+  status('Meadow restored');
+}
+let marks = '';
+for (let i = 0; i < 60; i++) {
+  const a = (i * Math.PI * 2) / 60,
+    r = i % 5 ? 45 : 42;
+  marks +=
+    '<path d="M' +
+    (68 + r * Math.sin(a)) +
+    ' ' +
+    (68 - r * Math.cos(a)) +
+    'L' +
+    (68 + 49 * Math.sin(a)) +
+    ' ' +
+    (68 - 49 * Math.cos(a)) +
+    '" stroke="currentColor" opacity="' +
+    (i % 5 ? 0.44 : 0.96) +
+    '"/>';
+}
+['N', 'E', 'S', 'W'].forEach((t, i) => {
+  const a = (i * Math.PI) / 2;
+  marks +=
+    '<text x="' +
+    (68 + 60 * Math.sin(a)) +
+    '" y="' +
+    (72 - 60 * Math.cos(a)) +
+    '" font-size="12" text-anchor="middle" fill="currentColor">' +
+    t +
+    '</text>';
+});
+$('ticks').innerHTML = marks;
+
+const dial = $('dial');
+function dialMove(e) {
+  const r = dial.getBoundingClientRect(),
+    x = e.clientX - r.left - r.width / 2,
+    y = e.clientY - r.top - r.height / 2;
+  if (Math.hypot(x, y) > 6) changeWind(Math.round((Math.atan2(x, -y) * 180) / Math.PI));
+}
+dial.onpointerdown = (e) => {
+  dial.setPointerCapture(e.pointerId);
+  dialMove(e);
+};
+dial.onpointermove = (e) => {
+  if (dial.hasPointerCapture(e.pointerId)) dialMove(e);
+};
+dial.onkeydown = (e) => {
+  const delta = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 }[e.code];
+  if (delta) {
+    e.preventDefault();
+    changeWind(wind.bearing + delta * (e.shiftKey ? 15 : 1));
+  }
+};
+$('strength').oninput = (e) => {
+  wind.speed = +e.target.value;
+  changeWind(wind.bearing);
+};
+$('calm').onclick = () => {
+  wind.speed = 0;
+  wind.age = Infinity;
+  $('strength').value = 0;
+  changeWind(wind.bearing);
+};
+$('gust').onclick = () => {
+  wind.trigger();
+  setPlaying(true);
+  updateUI();
+};
+$('reset').onclick = reset;
+$('play').onclick = () => setPlaying(!playing);
+$('step').onclick = () => {
+  setPlaying(false);
+  advance();
+  updateUI();
+};
+$('rate').onclick = () => {
+  rate = rate === 1 ? 0.5 : rate === 0.5 ? 0.25 : 1;
+  $('rate').textContent = rate + '×';
+};
+$('overlay').onchange = () => ($('legend').hidden = !$('overlay').checked);
+$('help').onclick = () => {
+  $('guide').showModal();
+  keys.clear();
+};
+$('close').onclick = () => $('guide').close();
+const actions = {
+  Space: 'play',
+  KeyG: 'gust',
+  KeyR: 'reset',
+  Period: 'step',
+  KeyT: 'rate',
+  KeyI: 'overlay',
+  KeyV: 'overlay',
+  Home: 'home',
+  Slash: 'help',
+};
+window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.altKey || e.metaKey || $('guide').open) return;
+  unlockAudio();
+  if (e.code === 'Escape') {
+    if ($('hud').hidden) {
+      $('hud').hidden = false;
+      layout();
+    } else if (focus) setMode('');
+    return;
+  }
+  if (
+    e.code === 'Space' &&
+    e.target.matches('button:focus-visible,select,input[type=checkbox]:focus-visible')
+  )
+    return;
+  if (['KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyE', 'KeyQ', 'ShiftLeft'].includes(e.code)) {
+    keys.add(e.code);
+    e.preventDefault();
+  }
+  if (e.repeat) return;
+  if (e.code === 'KeyH') {
+    $('hud').hidden = !$('hud').hidden;
+    layout();
+  } else if (actions[e.code]) {
+    e.preventDefault();
+    $(actions[e.code]).click();
+  }
+});
+window.addEventListener('keyup', (e) => keys.delete(e.code));
+window.addEventListener('blur', () => keys.clear());
+window.addEventListener('pointerdown', unlockAudio);
+window.addEventListener('resize', layout);
+function advance() {
+  for (const event of sim.step()) {
+    if (event.type === 'strike') ring(event.index, event.impact * 4);
+    else if (event.type !== 'wet' || (event.id.endsWith('crate') && sim.time > 2))
+      status(event.id + ' · ' + event.type);
+  }
+}
+let last = performance.now(),
+  prevAge = Infinity;
+const lastPosition = vec(),
+  lastRotation = new T.Quaternion();
+let renderedModel,
+  renderedState = '';
+function frame(now) {
+  const delta = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  if (playing) {
+    accumulator += delta * rate;
+    while (accumulator >= STEP) {
+      advance();
+      accumulator -= STEP;
+    }
+    if (wind.age !== prevAge) {
+      updateUI();
+      prevAge = wind.age;
+    }
+  }
+  updateCamera(delta);
+  // Keep the camera live while paused, without re-drawing a stationary scene.
+  const state = [
+    sim.tick,
+    wind.bearing,
+    wind.speed,
+    $('overlay').checked,
+    $('height').value,
+    camera.aspect,
+    camera.view.offsetX,
+    canvas.width,
+    canvas.height,
+  ].join('/');
+  if (
+    !playing &&
+    renderedModel === sim &&
+    renderedState === state &&
+    lastPosition.equals(camera.position) &&
+    lastRotation.equals(camera.quaternion)
+  ) {
+    requestAnimationFrame(frame);
+    return;
+  }
+  renderedModel = sim;
+  renderedState = state;
+  lastPosition.copy(camera.position);
+  lastRotation.copy(camera.quaternion);
+  draw(sim, $('overlay').checked, $('height').value);
+  scene.fog.density = 0.0135 * Math.min(1, 29 / camera.position.length());
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+$('windPanel').hidden = innerWidth < 740 || innerHeight < 480;
+$('panelSwitch').setAttribute('aria-expanded', !$('windPanel').hidden);
+layout();
+setPlaying(true);
+updateUI();
+frame(last);
+$('loading').hidden = true;
