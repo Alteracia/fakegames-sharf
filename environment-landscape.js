@@ -1,14 +1,12 @@
 import * as T from 'three';
 import { randomStream } from './environment-model.js';
+import { groundHeight, rocks, shoreRock, SEA, N, HALF } from './environment-coast.js';
+import { createWater } from './environment-water.js';
 
 const { sin, cos, hypot } = Math;
 const { smoothstep } = T.MathUtils;
 const v = (x, y, z) => new T.Vector3(x, y, z);
 const color = (hex) => new T.Color(hex);
-const groundHeight = (x, z) => {
-  const d = hypot(x, z);
-  return -0.01 + smoothstep(d, 14, 24) * (-2.2 + 1.6 * sin(0.25 * x) * cos(0.24 * z) + 0.8 * cos(0.46 * z));
-};
 function path(x, z) {
   const trail = Math.abs(x - 1 - 0.85 * sin(z * 0.44));
   const cross = Math.abs(z - 2.25 - 0.52 * sin(x * 0.82));
@@ -51,22 +49,25 @@ function sky(scene) {
       colors = [];
     for (let i = 0; i <= 128; i++) {
       const a = (i / 128) * Math.PI * 2;
-      const radius = 68 - 13 * layer;
-      const peak = 13 - layer * 3 + sin(a * 9 + layer * 5) * 3 + sin(a * 4 + layer) * 3 + rng(-1, 1);
-      const tint = color([0x6a899c, 0x446875, 0x345f5d][layer]);
-      for (const [r, y] of [
-        [radius - 8, -4],
-        [radius, peak * 0.66],
-        [radius + 3, peak],
+      const radius = 76 - 17 * layer;
+      const peak =
+        (1 + sin(a * 9 + layer * 5) * 0.35 + sin(a * 4 + layer) * 0.36 + rng(-0.11, 0.11)) *
+        [9.5, 4.6, 1.8][layer];
+      const tint = color([0x819cae, 0x587f89, 0x30625e][layer]);
+      for (const [r, y, shade] of [
+        [radius - 10, -4, 0.45],
+        [radius - 6, -0.2 + rng(-0.4, 0.4), 0.73],
+        [radius + rng(-2, 1), peak * 0.58, 0.92],
+        [radius + 3, peak, 1.24],
       ]) {
         positions.push(sin(a) * r, y, cos(a) * r);
-        const c = tint.clone().multiplyScalar(y === peak ? 1.26 : 1);
+        const c = tint.clone().multiplyScalar(shade * rng(0.83, 1.23));
         colors.push(c.r, c.g, c.b);
       }
       if (i)
-        for (let k = 0; k < 2; k++) {
-          const j = (i - 1) * 3 + k;
-          indices.push(j, j + 1, j + 3, j + 1, j + 4, j + 3);
+        for (let k = 0; k < 3; k++) {
+          const j = (i - 1) * 4 + k;
+          indices.push(j, j + 1, j + 4, j + 1, j + 5, j + 4);
         }
     }
     const geo = new T.BufferGeometry();
@@ -75,13 +76,27 @@ function sky(scene) {
     geo.setIndex(indices);
     scene.add(new T.Mesh(geo, new T.MeshBasicMaterial({ vertexColors: true, side: T.DoubleSide })));
   }
+  // A quiet tree line gives the distant water an irregular silhouette.
+  const forest = new T.InstancedMesh(new T.ConeGeometry(1, 1, 6), new T.MeshBasicMaterial(), 1300);
+  const tree = new T.Object3D();
+  for (let i = 0; i < forest.count; i++) {
+    const a = (2 * Math.PI * i) / forest.count,
+      r = rng(36.8, 39.6);
+    const h = (1.65 + 0.65 * sin(17 * a) + 0.72 * sin(8 * a)) * rng(0.65, 1.48);
+    tree.position.set(r * sin(a), h * 0.5 - 0.8, r * cos(a));
+    tree.scale.set(0.23 * h, h, 0.23 * h);
+    tree.updateMatrix();
+    forest.setMatrixAt(i, tree.matrix);
+    forest.setColorAt(i, color(0x244d50).multiplyScalar(rng(0.55, 1.12)));
+  }
+  scene.add(forest);
 }
 
 export function landscape(scene) {
   const rng = randomStream(88),
     obj = new T.Object3D();
   sky(scene);
-  const geo = new T.PlaneGeometry(90, 90, 300, 300);
+  const geo = new T.PlaneGeometry(2 * HALF, 2 * HALF, N - 1, N - 1);
   geo.rotateX(-Math.PI / 2);
   const pos = geo.attributes.position,
     tints = [];
@@ -99,6 +114,7 @@ export function landscape(scene) {
       .lerp(high, s)
       .lerp(sand, (1 - smoothstep(path(x, z), 0.12, 1)) * (1 - smoothstep(r, 10, 14)));
     c.lerp(color(0x67854c), smoothstep(r, 11, 15) * 0.75);
+    c.lerp(sand, 1 - smoothstep(pos.getY(i), SEA + 0.52, SEA + 1.12));
     tints.push(c.r, c.g, c.b);
   }
   geo.setAttribute('color', new T.Float32BufferAttribute(tints, 3));
@@ -106,16 +122,12 @@ export function landscape(scene) {
   const ground = new T.Mesh(geo, new T.MeshStandardMaterial({ vertexColors: true, flatShading: true }));
   ground.receiveShadow = true;
   scene.add(ground);
-  const lake = new T.Mesh(
-    new T.CircleGeometry(57, 100),
-    new T.MeshStandardMaterial({ color: 0x2989a1, roughness: 0.36 })
-  );
-  lake.rotation.x = -Math.PI / 2;
-  lake.position.y = -1.24;
-  scene.add(lake);
+  const water = createWater(scene);
+  water.wet(ground.material);
 
   function batch(geometry, count, shadows = true) {
     const inst = new T.InstancedMesh(geometry, new T.MeshStandardMaterial({ flatShading: true }), count);
+    if (geometry === shoreRock) water.wet(inst.material);
     inst.count = 0;
     inst.castShadow = shadows;
     inst.receiveShadow = true;
@@ -132,14 +144,14 @@ export function landscape(scene) {
   // The tree line sits outside the interactive clearing.
   const pine = batch(new T.ConeGeometry(1, 1, 7), 700);
   const stem = batch(new T.CylinderGeometry(0.6, 1, 1, 6), 220);
-  const stone = batch(new T.DodecahedronGeometry(1), 450);
+  const stone = batch(shoreRock, rocks.length + 130);
   for (let i = 0; i < 219; i++) {
     const a = rng(0, 6.283),
       r = rng(16, 39),
       x = r * sin(a),
       z = r * cos(a),
       y = groundHeight(x, z);
-    if (y < -1.32 || sin(a * 6) < -0.53 || (x < 1 && z > 10)) continue;
+    if (y < -0.53 || sin(a * 6) < -0.53 || (x < 1 && z > 10)) continue;
     const h = rng(2, 7);
     stem(x, y + 0.26 * h, z, 0.041 * h, 0.6 * h, 0.041 * h, 0x745841);
     for (let j = 0; j < 3; j++) {
@@ -147,16 +159,7 @@ export function landscape(scene) {
       pine(x, y + h * (0.38 + j * 0.206), z, size, h * 0.49, size, [0x24594b, 0x36705a, 0x54835e][j], a + j);
     }
   }
-  for (let i = 0; i < 96; i++) {
-    const a = rng(0, 6.283),
-      r = rng(13, 22);
-    for (let k = 0; k < 3; k++) {
-      const x = r * sin(a) + rng(-0.7, 0.7),
-        z = r * cos(a) + rng(-0.7, 0.7),
-        s = rng(0.2, 1.2);
-      stone(x, groundHeight(x, z), z, s, s * rng(0.42, 1.1), s * 0.73, k === 1 ? 0x998e73 : 0x888a74, a);
-    }
-  }
+  for (const r of rocks) stone(r.x, r.y, r.z, r.w, r.h, r.d, r.color, r.angle);
   for (let i = 0; i < 130; i++) {
     const x = rng(-9, 9),
       z = rng(-9, 9),
@@ -241,6 +244,22 @@ export function landscape(scene) {
           j > 1 ? 0xffdc57 : 0xfff2d3
         );
   }
+  // Sparse dune grass, planted above the highest wash.
+  for (let i = 0; i < 1200 && clusters.length < grass.instanceMatrix.count; i++) {
+    const a = rng(0, 6.283),
+      r = rng(14, 18.3),
+      x = r * sin(a),
+      z = r * cos(a),
+      y = groundHeight(x, z);
+    if (y < SEA + 0.72 || sin(2.4 * x + z) + cos(2 * z - 1.6 * x) < 0.05) continue;
+    obj.position.set(x, y - 0.04, z);
+    obj.scale.set(1, rng(0.64, 1.73), 1);
+    obj.rotation.y = 0;
+    obj.updateMatrix();
+    grass.setMatrixAt(clusters.length, obj.matrix);
+    grass.setColorAt(clusters.length, color(rng() > 0.55 ? 0x9ca847 : 0xbba35a));
+    clusters.push(v(x, y + 0.16, z));
+  }
   grass.count = clusters.length;
   const reading = v(0, 0, 0);
   let last = -1,
@@ -253,6 +272,7 @@ export function landscape(scene) {
       return;
     last = sim.tick;
     lastModel = sim;
+    water(sim);
     heading = sim.wind.bearing;
     speed = sim.wind.speed;
     for (let i = 0; i < clusters.length; i++) {

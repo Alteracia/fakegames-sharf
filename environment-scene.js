@@ -156,6 +156,28 @@ function makeHearth(g) {
     add(g, cylinder(0.1, 0.118, 1, materials.edge), 0, 0.05, 0).rotation.set(PI / 2, 0, (i * PI) / 4);
   add(g, cylinder(0.35, 0.34, 0.12, mat(0xfa6621)), 0, 0.09, 0);
 }
+function makeBrazier(g) {
+  const iron = mat(0x342e2b),
+    copper = mat(0xb36a40);
+  add(g, cylinder(0.38, 0.49, 0.43, materials.stone, 8), 0, -0.47, 0);
+  add(g, cylinder(0.17, 0.24, 0.31, iron, 8), 0, -0.115, 0);
+  add(g, cylinder(0.228, 0.228, 0.045, copper), 0, -0.18, 0);
+  add(g, cylinder(0.46, 0.19, 0.29, iron, 12), 0, 0.19, 0);
+  add(g, cylinder(0.465, 0.465, 0.06, copper, 12), 0, 0.32, 0);
+  add(g, cylinder(0.4, 0.4, 0.042, materials.bark), 0, 0.36, 0);
+  for (let i = 0; i < 12; i++) {
+    const a = (PI * i) / 6;
+    add(g, box(0.04, 0.37, 0.045, copper), 0.335 * sin(a), 0.2, 0.335 * cos(a)).rotation.set(
+      0.72,
+      a,
+      0,
+      'YXZ'
+    );
+    add(g, sphere(0.032, materials.brass), 0.465 * sin(a), 0.32, 0.465 * cos(a));
+  }
+  for (let i = 0; i < 4; i++)
+    add(g, cylinder(0.054, 0.06, 0.65, materials.edge), 0, 0.42, 0).rotation.set(PI / 2, 0, i * 0.8);
+}
 function makeFountain(g) {
   const teal = mat(0x348b91);
   add(g, cylinder(1, 1.04, 0.27, materials.stone, 24), 0, -0.045, 0);
@@ -318,6 +340,10 @@ function makeParticles(scene) {
         temp.quaternion.setFromUnitVectors(up, temp.scale.copy(p.vel).normalize());
         temp.scale.set(0.74, 1 + p.vel.length() * 0.15, 0.74);
       } else batch.setColorAt(batch.count, tint.setHex(p.owner.id.startsWith('Oak') ? 0x9fe5a9 : 0xffecb2));
+      if (p.type === 'fire' && p.owner === sim.brazier) {
+        temp.quaternion.setFromUnitVectors(up, temp.scale.copy(p.vel).normalize());
+        temp.scale.set(0.24, 0.62, 0.24).multiplyScalar(1 - age);
+      }
       temp.updateMatrix();
       batch.setMatrixAt(batch.count++, temp.matrix);
     }
@@ -449,7 +475,8 @@ export function createScene(model) {
   const sun = add(scene, new T.DirectionalLight(0xffedcc, 2.36), -11, 16, 8);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
-  Object.assign(sun.shadow.camera, { left: -16, right: 16, top: 16, bottom: -16, near: 0.1, far: 55 });
+  sun.position.multiplyScalar(1.6);
+  Object.assign(sun.shadow.camera, { left: -25, right: 25, top: 25, bottom: -25, near: 0.1, far: 70 });
   sun.shadow.normalBias = 0.018;
   sun.shadow.bias = -0.00015;
   const grass = landscape(scene);
@@ -460,6 +487,8 @@ export function createScene(model) {
     parts = [],
     updates = [];
   const light = add(scene, new T.PointLight(0xff8024, 3.8, 4, 1.4));
+  const shoreLight = add(scene, new T.PointLight(0xff7931, 3.8, 4.5, 1.5));
+  shoreLight.position.copy(model.brazier.center).y += 0.72;
   const flare = document.createElement('canvas');
   flare.width = flare.height = 96;
   const ctx = flare.getContext('2d');
@@ -483,7 +512,14 @@ export function createScene(model) {
       makeFountain(g);
       add(scene, cylinder(0.895, 0.895, 0.04, materials.water, 32), b.center.x, 0.34, b.center.z);
     } else if (id === 'Hearth') makeHearth(g);
-    else if (id === 'Rock') add(g, sphere(0.35, materials.stone)).scale.set(1, 0.72, 0.92);
+    else if (id === 'Brazier') makeBrazier(g);
+    else if (model.posts.includes(b)) {
+      add(g, cylinder(0.14, 0.155, b.height + 0.58, materials.wood, 9), 0, -0.29, 0);
+      add(g, cylinder(0.15, 0.16, 0.09, materials.edge, 9), 0, b.height / 2 - 0.14, 0);
+      for (let j = 0; j < 4; j++)
+        add(g, cylinder(0.168, 0.168, 0.042, materials.rope), 0, b.height / 2 - 0.24 - j * 0.045, 0);
+      add(g, cylinder(0.102, 0.102, 0.008, materials.bark, 9), 0, b.height / 2, 0);
+    } else if (id === 'Rock') add(g, sphere(0.35, materials.stone)).scale.set(1, 0.72, 0.92);
     else if (id.endsWith('crate')) makeCrate(g);
     else if (id === 'Banner') {
       const cloth = makeCloth(g);
@@ -535,7 +571,7 @@ export function createScene(model) {
       flame.visible = glow.visible = b.burning;
       if (!b.burning) continue;
       const pos = sim.flamePoint(b);
-      if (b !== sim.camp) pos.y += b.height * 0.44;
+      if (b !== sim.camp && b !== sim.brazier) pos.y += b.height * 0.44;
       flame.position.copy(pos);
       const flow = sim.local(pos, b);
       const dir = flow.multiplyScalar(0.06).add(up).normalize();
@@ -551,6 +587,7 @@ export function createScene(model) {
     light.position.copy(sim.camp.center);
     light.position.y = 0.87;
     light.intensity = sim.camp.burning ? 4 + 0.5 * sin(sim.time * 17) : 0;
+    shoreLight.intensity = sim.brazier.burning ? 5 + 0.7 * sin(sim.time * 14) : 0;
     for (const update of updates) update(sim);
     particles(sim);
     grass(sim);

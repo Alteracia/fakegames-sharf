@@ -58,7 +58,7 @@ export function pose(box) {
 
 // Slab intersection in obstacle coordinates. Use a unit ray for distances
 // and an unnormalized displacement with limit 1 for particle flight times.
-function intersect(origin, delta, half, limit = Infinity) {
+export function intersect(origin, delta, half, limit = Infinity) {
   let enter = 0,
     leave = limit;
   for (let i = 0; i < 3; i++) {

@@ -41,6 +41,11 @@
           <select id="focus" aria-label="Camera focus">
             <option value="">Free flight</option>
             <option value="home">Overview</option>
+            <option>North Shore</option>
+            <option>Breakers</option>
+            <option>Brazier</option>
+            <option>Pier post</option>
+            <option>Mooring</option>
             <option>High wall</option>
             <option>Low wall</option>
             <option>Rock</option>
@@ -151,11 +156,16 @@
     </div>
     <dialog id="guide">
       <div class="row heading">
-        <h2>Explore the meadow</h2>
+        <h2>Explore the island</h2>
         <button id="close" aria-label="Close guide">×</button>
       </div>
       <p>Drag the compass to set where wind comes from. Try these experiments at <b>12 m/s</b>.</p>
       <ul>
+        <li>
+          <b>0° · North Shore</b> — Press <kbd>G</kbd> as a wave approaches the rocks. Watch the spray
+          reach the posts and brazier. Select <b>Breakers</b> for a close view. Reset, then try
+          <b>180°</b> and give the swells a few seconds to turn.
+        </li>
         <li>
           <b>0° · Shelter</b> — Turn on the wind field. Compare the paired ribbons at the 1 m and 2 m walls.
         </li>
@@ -182,7 +192,7 @@
         <b>I</b> or <b>V</b> toggles the field and <b>H</b> hides controls.
       </p>
     </dialog>
-    <div id="loading" role="status">Preparing the meadow…</div>
+    <div id="loading" role="status">Preparing the island…</div>
     <script type="module" src="environment-app.js"></script>
   </body>
 </html>

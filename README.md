@@ -1,12 +1,19 @@
 # Windborne
 
-Explore one meadow with a free camera. Change the wind, follow a gust over the walls, listen to the chime, and watch a moving gate change the shelter behind it. The environment demo lives on `demo-wind-environment`. The earlier wind demo stays on `v2`, and the character work stays on `main`.
+Explore a rocky island with a free camera. Steer the wind to build waves, throw spray over the rocks and put out a coastal fire. Press Home to visit the meadow with its shelter, chime, fire and breakage experiments. The environment demo lives on `demo-wind-environment`. The earlier wind demo stays on `v2`, and the character work stays on `main`.
 
 ## Start the demo
 
 Use Node.js 22 or later. Run `npm ci` once, then `npm start` and open [the local demo](http://127.0.0.1:5174/) in a browser with WebGL 2. All assets and the physics library load locally. Set `$env:WIND_PORT = '5186'` in PowerShell before starting to use a different port.
 
-## Try a gust
+## Watch the surf
+
+1. **North Shore** opens with wind from 0° at 12 m/s. Watch the water split around the rocks, leaving dark wet bands as the foam recedes. The readout shows the brazier and the average wetness of the two posts.
+2. Press **G** as a crest approaches the rocks. Fine mist blows inland and larger drops fall sooner. Enough spray can extinguish the fire. A gust between breakers can miss. For a repeatable example, press **R** and trigger a gust about one second later at normal speed.
+3. Choose **Breakers** for a close view of the whitecaps. The water level shows the height just offshore relative to still water. Pause with **Space** and press **.** to follow a splash one step at a time.
+4. Reset, turn the wind to **180°** and allow 3–5 seconds for the old swells to fade. Try another gust. The strongest surf now hits the south shore. Choose **Calm** to let the water settle.
+
+## Explore the meadow
 
 1. **Compare the walls.** Start with wind from 0° at 12 m/s. Choose **Low wall** in the camera menu. The red ribbon at 1.6 m streams over the wall while the yellow one at 0.5 m hangs in shelter. Select **High wall** to see a calm region that extends about 2.5 m behind the wall. Switch the wind field between heights to inspect the edges. Turn the wind to 180° and watch the shelter change sides.
 2. **Spread a fire.** Select **Hearth**. Set 90° at 12 m/s. Hold the wind steady for several seconds to dry both crates, ignite the first and spread fire to the second. Return to 0° and give the spray time to put both fires out. Select either crate to inspect its wetness.
@@ -29,10 +36,12 @@ Use Node.js 22 or later. Run `npm ci` once, then `npm start` and open [the local
 ## Model and limits
 
 - `environment-wind.js` combines the steady wind and gust as vectors. A ray toward the wind source tests oriented boxes. A wall shelters roughly 1.25 times its height, with a short return to full speed. Flow bends near the sides and top. Low debris and small rocks provide no shelter, but still stop particles.
+- `environment-coast.js` builds a 20 cm grid from the terrain and upper faces of the shoreline rocks. `environment-surf.js` blends directional wave trains and reduces their height behind obstacles. Rising crests intersect the wet edge of that grid and the current faces of props at the waterline. The model approximates breaking with displaced water, foam and spray. It does not simulate overturning water, flooding or floating debris.
+- `environment-water.js` uses that same surface to draw the swells, depth tint, sky highlights, drifting foam, wet rock and spray. Contact tests run at the simulation rate even when the shore is out of view. Shore spray has its own particle budget and random stream. It shares the fountain’s wetting and cooling rules.
 - `environment-model.js` advances the scene at 60 fixed steps per second. It samples forces across the gate and tree crowns. Particles test their paths against the previous and current poses of obstacles. The first contact applies water or heat. Wet surfaces resist ignition and heat dries them. The chime uses coupled pendulums.
 - `environment-physics.js` uses Ammo/Bullet for loose panels, trunks and crowns. The wind, overlay and contact tests follow the pieces. `environment-scene.js` and `environment-landscape.js` draw the scene. The camera, playback and synthesized chime sound live in `environment-app.js`.
 - This is a stylized demonstration. The model approximates deflection, collisions, material temperatures and structural loads. The background hills and distant trees are scenery. The fabric uses a flexible mesh and a simplified contact surface. There is no pressure solver or fuel depletion.
 
 ## Verification
 
-Run `npm run test:environment` for the environment tests, or `npm test` to include the inherited character checks. The environment scenarios compare event order and body positions at 30, 60 and 120 display updates per second. These are repeatability checks, not rendering benchmarks. Use the experiments above to review visuals, controls and sound in the browser.
+Run `npm run test:environment` for the environment tests, or `npm test` to include the inherited character checks. The environment scenarios compare wave heights, impacts, wetting, event order and body positions at 30, 60 and 120 display updates per second. Use the experiments above to review visuals, performance, controls and sound in the browser.

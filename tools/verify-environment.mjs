@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { Vector3 } from 'three';
 import Ammo from './physics.mjs';
-import { Environment, STEP, thermal, exchange } from '../environment-model.js';
+import { Environment, STEP, thermal, exchange, randomStream } from '../environment-model.js';
+import { SEA, bed, sample as atBed } from '../environment-coast.js';
+import { MAX_SPRAY, Surf } from '../environment-surf.js';
 import {
   obstacle,
   pose,
@@ -163,12 +165,22 @@ function exercise(hz) {
           if (e.type === 'strike') notes.add(e.index);
           trace.push([e.tick, e.id, e.type, e.index]);
         }
+        for (const hit of sim.surf.impacts) {
+          trace.push([sim.tick, 'surf', hit.x, hit.y, hit.z, hit.object]);
+          assert.ok(Math.abs(sim.surf.waves.at(hit.x, hit.z) - hit.y) < 1e-5, 'contact at wave height');
+          if (!hit.object)
+            assert.ok(Math.abs(atBed(bed, hit.x, hit.z) - hit.y) < 1e-5, 'contact at bank or rock face');
+        }
         if (sim.tick % 60 === 0) {
           trace.push([
             sim.tick,
             ...sim.gate.center.toArray(),
             ...sim.trees.map((t) => t.trunk.center.y),
             sim.particles.length,
+            sim.surf.waves.at(-6, 20.7),
+            sim.surf.drops.length,
+            sim.brazier.wetness,
+            ...sim.posts.map((p) => p.wetness),
           ]);
         }
       }
@@ -192,6 +204,8 @@ function exercise(hz) {
 const baseline = exercise(60);
 for (const hz of [30, 120]) assert.deepEqual(exercise(hz), baseline, 'same events at ' + hz + ' fps');
 const fresh = new Environment(Ammo);
+assert.ok(fresh.brazier.burning && fresh.posts.every((p) => !p.wetness));
+assert.ok(!fresh.surf.drops.length && !fresh.surf.foam.some(Boolean));
 assert.equal(fresh.physics.free.length, 0);
 assert.ok(fresh.crates.every((t) => !t.wetness && !t.burning && !t.heat));
 assert.equal(fresh.particles.length, 0);
@@ -212,6 +226,138 @@ for (let i = 0; i < 180; i++) {
   assert.ok(!fresh.step().some((e) => e.type === 'strike'), 'calm does not generate notes');
 }
 fresh.dispose();
+
+function coast(speed, bearing, steps, check) {
+  const sim = new Environment(Ammo, speed, bearing);
+  try {
+    for (let i = 0; i < steps; i++) {
+      sim.step();
+      assert.ok(sim.surf.drops.length <= MAX_SPRAY);
+      check(sim);
+    }
+  } finally {
+    sim.dispose();
+  }
+}
+for (const bearing of [0, 42, 90, 180, 270]) {
+  let exposed = 0,
+    sheltered = 0,
+    banks = 0,
+    rocks = 0,
+    objects = 0,
+    windward = 0,
+    lee = 0;
+  coast(12, bearing, 220, (sim) => {
+    for (const p of sim.surf.impacts) {
+      if (p.object) objects++;
+      if (p.rough < 0.15) banks++;
+      if (p.rough > 0.65) rocks++;
+      if (p.x * sim.wind.velocity.x + p.z * sim.wind.velocity.z < 0) exposed++;
+      else sheltered++;
+    }
+    assert.ok(sim.brazier.burning, 'ordinary surf leaves fire lit');
+    windward += Math.abs(sim.surf.waves.at(-6, 20.7) - SEA);
+    lee += Math.abs(sim.surf.waves.at(-6, 18.75) - SEA);
+  });
+  assert.ok(banks && rocks && exposed > sheltered * 2, 'breakers follow the wind at ' + bearing);
+  if (bearing === 0) {
+    assert.ok(objects, 'a crest reaches the wooden posts');
+    assert.ok(windward > lee * 2, 'rock shelters water behind it');
+  }
+}
+coast(12, 0, 180, (sim) => {
+  if (sim.tick === 60) sim.wind.trigger();
+  if (sim.tick === 180) {
+    assert.ok(!sim.brazier.burning && sim.brazier.wetness > 0, 'well-timed spray extinguishes brazier');
+    assert.ok(
+      sim.posts.every((p) => p.wetness > 0),
+      'posts catch spray'
+    );
+    assert.ok(
+      sim.surf.foam.some((v) => v > 0.5),
+      'foam survives the initial impact'
+    );
+  }
+});
+coast(12, 0, 380, (sim) => {
+  const w = sim.surf.waves;
+  if (sim.tick === 5) sim.wind.bearing = 180;
+  if (sim.tick === 6) assert.ok(w.direction.z < -0.9 && w.breeze.z > 11, 'wind changes before the swell');
+  if (sim.tick === 245) {
+    assert.ok(w.direction.z > 0.9, 'swells have reversed after four seconds');
+    sim.wind.trigger();
+  }
+  if (sim.tick === 380) assert.ok(sim.brazier.burning, 'offshore gust misses the brazier');
+});
+coast(0, 0, 480, (sim) => {
+  if (sim.tick === 10) {
+    assert.ok(sim.surf.drops.length === 0 && sim.surf.impacts.length === 0);
+    sim.wind.trigger();
+  }
+  if (sim.tick === 80) {
+    assert.ok(sim.surf.waves.strength > 0.08, 'a gust from calm builds waves');
+    assert.ok(
+      sim.posts.some((p) => p.wetness > 0),
+      'water reaches the posts'
+    );
+  }
+  if (sim.tick === 480) {
+    assert.ok(sim.surf.waves.strength < 0.005 && sim.surf.drops.length === 0, 'surf settles after calm');
+    assert.ok(
+      sim.posts.every((p) => p.wetness === 0),
+      'the posts dry after the last splash'
+    );
+  }
+});
+function movingBreakwater() {
+  const panel = Object.assign(obstacle(v(0, SEA, 27), v(2, 1.6, 0.4)), { id: 'Panel', water: 0 });
+  const sea = new Surf(windVector(0, 12), randomStream(123));
+  const incident = new Wind(12, 0);
+  const scene = {
+    solids: [panel],
+    wind: incident,
+    time: 0,
+    local(p, ignore, out) {
+      return out.copy(this.wind.velocity);
+    },
+  };
+  let left = false,
+    right = false;
+  for (let tick = 1; tick <= 280; tick++) {
+    if (tick === 140) {
+      panel.previous.copy(panel.center);
+      panel.center.x = 4;
+      panel.rotation.setFromAxisAngle(v(0, 1, 0), Math.PI / 8);
+      pose(panel);
+    }
+    scene.time = tick * STEP;
+    sea.advance(scene, STEP);
+    panel.previous.copy(panel.center);
+    panel.prevInverse.copy(panel.inverse);
+    for (const p of sea.impacts)
+      if (p.object === 'Panel') {
+        const local = v(p.x, p.y, p.z).sub(panel.center).applyQuaternion(panel.inverse);
+        assert.ok(Math.abs(local.z - panel.half.z) < 1e-5, 'splash follows the rotated incident face');
+        if (tick < 140) left = true;
+        else right = true;
+      }
+  }
+  assert.ok(left && right && panel.water > 0, 'both panel poses catch swells');
+}
+movingBreakwater();
+
+coast(25, 0, 240, (sim) => {
+  if (sim.tick % 45 === 1) sim.wind.trigger();
+  if (sim.tick === 200) {
+    const drops = sim.surf.drops.filter((d) => d.age > 0.24);
+    assert.ok(drops.length > 0 && drops.every((d) => d.vel.z < 0), 'airborne spray travels downwind');
+    assert.ok(
+      sim.surf.waves.height.every((h) => Math.abs(h - SEA) < 0.8),
+      'storm height stays bounded'
+    );
+  }
+});
+console.log('Shore impacts, rock shelter, swell inertia, coastal fire and offshore spray passed.');
 console.log(
   'Fire spread, wetting, re-ignition, chimes, hinge motion, breakage and fresh resets passed at 30, 60 and 120 Hz.'
 );

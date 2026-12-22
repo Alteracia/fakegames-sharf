@@ -1,6 +1,8 @@
 import { Vector3, MathUtils } from 'three';
 import { Wind, sampleWind, obstacle, pose, firstContact, stepChime } from './environment-wind.js';
 import { DebrisWorld } from './environment-physics.js';
+import { Surf } from './environment-surf.js';
+import { groundHeight, bed, sample } from './environment-coast.js';
 
 const v = (x = 0, y = 0, z = 0) => new Vector3(x, y, z);
 const up = v(0, 1, 0);
@@ -42,6 +44,7 @@ function remember(box) {
 export class Environment {
   constructor(Ammo, speed = 12, bearing = 0) {
     this.wind = new Wind(speed, bearing);
+    this.surf = new Surf(this.wind.velocity, randomStream(1271));
     this.time = 0;
     this.tick = 0;
     this.random = randomStream(339);
@@ -111,6 +114,13 @@ export class Environment {
     ];
     this.fountain = make('Fountain', 0.4, 0.19, 7.85, 1.8, 0.38, 1.8);
     this.jet = v(0.4, 1.02, 7.85);
+    const shoreProp = (name, x, z, w, h) => make(name, x, groundHeight(x, z) + h / 2, z, w, h, w, true);
+    this.brazier = shoreProp('Brazier', -5.86, 16.9, 0.86, 0.81);
+    Object.assign(this.brazier, thermal(true, true));
+    this.posts = [
+      shoreProp('Pier post', -7.57, 17.1, 0.29, 1.21),
+      shoreProp('Mooring', -4.55, 19.22, 0.31, 0.94),
+    ];
     this.physics = new DebrisWorld(Ammo, this.solids);
     this.forces = (box) => this.local(box.center, box.owner || box);
   }
@@ -233,7 +243,7 @@ export class Environment {
   }
   flamePoint(box) {
     // Flames rise from the fuel bed or from the sides of burning objects.
-    const exposed = box === this.camp ? 0.5 : box === this.gate ? 0.17 : 0.015;
+    const exposed = box === this.camp || box === this.brazier ? 0.5 : box === this.gate ? 0.17 : 0.015;
     return box.center.clone().addScaledVector(up, box.height * exposed);
   }
   updateParticles() {
@@ -287,7 +297,11 @@ export class Environment {
           p.falling = true;
         } else p.life = 0;
       }
-      if (p.life <= 0 || pos.y < 0.012 || pos.length() > 34) this.particles.splice(i, 1);
+      const floor =
+        pos.x * pos.x + pos.z * pos.z < 196
+          ? 0.012
+          : Math.max(sample(bed, pos.x, pos.z), this.surf.waves.at(pos.x, pos.z));
+      if (p.life <= 0 || pos.y < floor || pos.length() > 34) this.particles.splice(i, 1);
     }
     for (const box of this.solids) {
       const before = box.wetness;
@@ -305,6 +319,7 @@ export class Environment {
     for (const t of this.trees) this.updateTree(t);
     this.physics.step(STEP, this.forces);
     this.updateHanging();
+    this.surf.advance(this, STEP);
     this.updateParticles();
     return this.events;
   }

@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { Environment, STEP } from './environment-model.js';
 import { gustSpeed } from './environment-wind.js';
 import { createScene } from './environment-scene.js';
+import { SEA } from './environment-coast.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('view');
@@ -76,6 +77,8 @@ function setMode(id) {
   hints();
 }
 const vec = (x, y, z) => new T.Vector3(x, y, z);
+const northShore = vec(-6.76, -0.77, 19.2);
+const breakers = vec(-8.1, -0.82, 21.08);
 function layout() {
   camera.aspect = innerWidth / innerHeight;
   camera.fov = T.MathUtils.clamp(43 / camera.aspect, 43, 64);
@@ -99,6 +102,8 @@ function overview() {
   camera.lookAt(-0.25, 1.1, 0.56);
 }
 function target() {
+  if (focus === 'North Shore') return northShore;
+  if (focus === 'Breakers') return breakers;
   if (focus === 'Chime') return sim.chime.center;
   return sim.byId.get(focus).center;
 }
@@ -107,6 +112,11 @@ function select(id) {
   setMode(id);
   if (!id) return;
   const offset = {
+    'North Shore': [5.75, 4.4, -6.15],
+    Breakers: [3.6, 1.53, -2.62],
+    Brazier: [3.1, 1.6, -2.6],
+    'Pier post': [3.3, 1.73, -2.1],
+    Mooring: [3.3, 1.73, -2.1],
     'High wall': [7, 5.2, -4.75],
     'Low wall': [-5, 2.85, -1.62],
     Rock: [1.65, 1.84, 1.1],
@@ -157,6 +167,15 @@ function updateCamera(dt) {
       .length()
       .toFixed(1);
     let readout = speed + ' m/s local wind';
+    if (focus === 'North Shore') {
+      const wet = Math.round((sim.posts.reduce((sum, p) => sum + p.wetness, 0) * 100) / sim.posts.length);
+      readout =
+        'Brazier · ' + (sim.brazier.burning ? 'Burning' : 'Extinguished') + '\nPosts · ' + wet + '% wet';
+    }
+    if (focus === 'Breakers') {
+      const elevation = Math.round((sim.surf.waves.at(object.x, object.z + 2) - SEA) * 100);
+      readout += '\nWater level · ' + (elevation > 0 ? '+' : '') + elevation + ' cm';
+    }
     if (focus.endsWith('wall')) {
       const downwind = wind.velocity.clone().normalize();
       const depth = Math.min(part.half.x / Math.abs(downwind.x), part.half.z / Math.abs(downwind.z));
@@ -356,7 +375,7 @@ function reset() {
   accumulator = 0;
   setPlaying(true);
   updateUI();
-  status('Meadow restored');
+  status('Island restored');
 }
 let marks = '';
 for (let i = 0; i < 60; i++) {
@@ -546,6 +565,7 @@ function frame(now) {
 $('windPanel').hidden = innerWidth < 740 || innerHeight < 480;
 $('panelSwitch').setAttribute('aria-expanded', !$('windPanel').hidden);
 layout();
+select('North Shore');
 setPlaying(true);
 updateUI();
 frame(last);
