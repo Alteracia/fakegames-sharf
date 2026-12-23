@@ -19,23 +19,29 @@ function path(x, z) {
   );
 }
 
-function sky(scene) {
+function sky(scene, sun) {
   scene.background = color(0xf6e6c6);
   scene.fog = new T.FogExp2(0xe1eee6, 0.0135);
+  const horizon = scene.background, zenith = color(0x58bbec), distant = color(0xffffff);
   const dome = new T.Mesh(
     new T.SphereGeometry(160, 48, 32),
     new T.ShaderMaterial({
       side: T.BackSide,
+      uniforms: {
+        lightDirection: { value: sun.position }, lightTint: { value: sun.color },
+        horizon: { value: horizon }, zenith: { value: zenith },
+      },
       depthWrite: false,
       vertexShader: `varying vec3 dir;
-      void main(){dir=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+      void main(){dir=position-cameraPosition;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
       fragmentShader: `varying vec3 dir;
+      uniform vec3 lightDirection,lightTint,horizon,zenith;
       void main(){
         vec3 n=normalize(dir);
         float h=pow(max(0.,n.y),.56);
-        vec3 sky=mix(vec3(1.,.86,.63),vec3(.11,.54,.82),smoothstep(.0,.82,h));
-        float sun=max(0.,dot(n,normalize(vec3(-.72,.39,-.54))));
-        sky+=vec3(.68,.40,.19)*pow(sun,18.)+vec3(1.,.7,.45)*pow(sun,580.);
+        vec3 sky=mix(horizon,zenith,smoothstep(.0,.82,h));
+        float sun=max(0.,dot(n,normalize(lightDirection)));
+        sky+=lightTint*(.21*pow(sun,18.)+.56*pow(sun,460.)+2.6*smoothstep(.9991,.9993,sun));
         gl_FragColor=vec4(sky,1.);
         #include <colorspace_fragment>
       }`,
@@ -74,7 +80,9 @@ function sky(scene) {
     geo.setAttribute('position', new T.Float32BufferAttribute(positions, 3));
     geo.setAttribute('color', new T.Float32BufferAttribute(colors, 3));
     geo.setIndex(indices);
-    scene.add(new T.Mesh(geo, new T.MeshBasicMaterial({ vertexColors: true, side: T.DoubleSide })));
+    const mat = new T.MeshBasicMaterial({ vertexColors: true, side: T.DoubleSide });
+    mat.color = distant;
+    scene.add(new T.Mesh(geo, mat));
   }
   // A quiet tree line gives the distant water an irregular silhouette.
   const forest = new T.InstancedMesh(new T.ConeGeometry(1, 1, 6), new T.MeshBasicMaterial(), 1300);
@@ -90,12 +98,18 @@ function sky(scene) {
     forest.setColorAt(i, color(0x244d50).multiplyScalar(rng(0.55, 1.12)));
   }
   scene.add(forest);
+  forest.material.color = distant;
+  return (sky) => {
+    horizon.setHex(sky.horizon);
+    zenith.setHex(sky.zenith);
+    distant.setHex(sky.distance);
+  };
 }
 
-export function landscape(scene) {
+export function landscape(scene, sun) {
   const rng = randomStream(88),
     obj = new T.Object3D();
-  sky(scene);
+  const tintSky = sky(scene, sun);
   const geo = new T.PlaneGeometry(2 * HALF, 2 * HALF, N - 1, N - 1);
   geo.rotateX(-Math.PI / 2);
   const pos = geo.attributes.position,
@@ -122,7 +136,7 @@ export function landscape(scene) {
   const ground = new T.Mesh(geo, new T.MeshStandardMaterial({ vertexColors: true, flatShading: true }));
   ground.receiveShadow = true;
   scene.add(ground);
-  const water = createWater(scene);
+  const water = createWater(scene, sun);
   water.wet(ground.material);
 
   function batch(geometry, count, shadows = true) {
@@ -266,7 +280,7 @@ export function landscape(scene) {
     lastModel,
     heading,
     speed;
-  return (sim) => {
+  function grassWind(sim) {
     time.value = sim.time;
     if (lastModel === sim && last === sim.tick && heading === sim.wind.bearing && speed === sim.wind.speed)
       return;
@@ -281,5 +295,12 @@ export function landscape(scene) {
       wind.setXY(i, reading.x * m, reading.z * m);
     }
     wind.needsUpdate = true;
+  }
+  return {
+    grass: grassWind,
+    setSky(sky) {
+      tintSky(sky);
+      water.light(sky);
+    },
   };
 }

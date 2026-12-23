@@ -12,6 +12,7 @@ const routes = new Map([
   ['/addons/loaders/GLTFLoader.js', 'node_modules/three/examples/jsm/loaders/GLTFLoader.js'],
   ['/addons/utils/BufferGeometryUtils.js', 'node_modules/three/examples/jsm/utils/BufferGeometryUtils.js'],
   ['/addons/controls/OrbitControls.js', 'node_modules/three/examples/jsm/controls/OrbitControls.js'],
+  ['/addons/objects/Reflector.js', 'node_modules/three/examples/jsm/objects/Reflector.js'],
 ]);
 for (const name of [
   'index.html',
@@ -23,6 +24,8 @@ for (const name of [
   'environment-scene.js',
   'environment-landscape.js',
   'environment-water.js',
+  'environment-water-maps.js',
+  'environment-splash.js',
   'environment-surf.js',
   'environment-coast.js',
   'environment.css',

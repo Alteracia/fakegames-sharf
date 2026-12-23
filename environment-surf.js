@@ -7,6 +7,7 @@ const { clamp, smoothstep } = MathUtils;
 const DIRECTIONS = 16,
   TAU = 2 * PI;
 export const MAX_SPRAY = 1700;
+export const MAX_SPLASHES = 192;
 
 const shelf = [];
 for (let i = N; i < bed.length - N; i++) {
@@ -243,6 +244,7 @@ export class Surf {
     this.random = random;
     this.drops = [];
     this.impacts = [];
+    this.splashes = [];
     this.foam = new Float32Array(N * N);
     this.backwash = new Float32Array(N * N);
     this.wet = new Float32Array(N * N).fill(SEA - 0.5);
@@ -366,6 +368,15 @@ export class Surf {
     const jet =
       (1.15 + rough * 2.35 + power + vigor * (1.9 + 2.35 * rough) + 4.7 * fan) *
       min(1, this.waves.strength * 6);
+    // Keep the illustrated sheet across fixed steps, even if a rendered
+    // frame skips the original impact. The droplets still carry the water.
+    if (rough > 0.26 && jet > 2.5 && this.splashes.length < MAX_SPLASHES) {
+      const seed = sin(x * 58.73 + z * 37.17 + y * 23.5) * 317.89;
+      this.splashes.push({
+        x, y, z, nx, nz, jet, age: 0, seed: seed - Math.floor(seed),
+        duration: 0.43 + min(0.39, jet * 0.037), drift: new Vector3(),
+      });
+    }
     for (let j = 0; j < count && this.drops.length < MAX_SPRAY; j++) {
       // The centre of the fan shoots up the face. The edges peel out
       // sideways and the light veil separates from the heavier arcs.
@@ -382,6 +393,15 @@ export class Surf {
   }
   advance(sim, dt) {
     this.waves.advance(sim.wind.velocity, sim.time, dt);
+    for (let i = this.splashes.length - 1; i >= 0; i--) {
+      const splash = this.splashes[i];
+      splash.age += dt;
+      if (splash.age >= splash.duration) {
+        this.splashes.splice(i, 1);
+        continue;
+      }
+      splash.drift.addScaledVector(sim.wind.velocity, dt * min(0.11, splash.age * 0.38));
+    }
     const dir = this.waves.direction;
     if (dir.lengthSq() > 0.04) {
       for (const box of sim.solids) {

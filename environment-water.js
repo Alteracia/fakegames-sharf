@@ -1,6 +1,8 @@
 import * as T from 'three';
 import { SEA, N, CELL, HALF, bed } from './environment-coast.js';
 import { MAX_SPRAY } from './environment-surf.js';
+import { foamTexture, rippleTexture, captureCoast } from './environment-water-maps.js';
+import { createSplashes } from './environment-splash.js';
 
 // Seamless paint grain. Store the two slope components separately so that
 // shifting the grain changes small highlights without displacing the shore.
@@ -64,8 +66,9 @@ function wetShore(material, uniforms) {
     shader.fragmentShader =
       `varying vec3 bankPos;
     varying float upFace;
-    uniform sampler2D surface,grain;
-    uniform float count,cell,sea;
+    uniform sampler2D surface,grain,foamMap,ripples;
+    uniform float count,cell,sea,clock;
+    uniform vec2 drift;
     ` +
       shader.fragmentShader.replace(
         '#include <roughnessmap_fragment>',
@@ -74,7 +77,8 @@ function wetShore(material, uniforms) {
         vec2 uvBank=bankPos.xz/(cell*count)+.5;
         vec4 wash=texture2D(surface,uvBank);
         float stain=wash.a*1.6-.8+sea;
-        vec2 stoneUV=bankPos.xz+bankPos.y*vec2(.36,.63);
+        vec3 axis=abs(normalize(cross(dFdx(bankPos),dFdy(bankPos))));
+        vec2 stoneUV=axis.y>=max(axis.x,axis.z)?bankPos.xz:(axis.x>axis.z?bankPos.zy:bankPos.xy);
         float noise=texture2D(grain,stoneUV*.83).b;
         float tide=1.-smoothstep(stain-.055,stain+.045,bankPos.y+.08*(noise-.55));
         float strata=texture2D(grain,stoneUV*vec2(.35,.76)).b;
@@ -84,15 +88,22 @@ function wetShore(material, uniforms) {
           diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.18,.27,.078)*(.4+noise),algae*.83);
         }
         diffuseColor.rgb*=.71+.28*noise+.34*strata;
-        diffuseColor.rgb*=mix(vec3(1.),vec3(.32,.44,.53),tide);
-        roughnessFactor=mix(roughnessFactor,.24+.17*noise,tide);
-        // A broken high-water line remains on exposed sand and on the
-        // seaward faces of rocks. Drying dissolves the thinner islands first.
-        float film=tide*wash.b;
-        float bubbles=texture2D(grain,stoneUV*1.95+.13*strata).b;
-        float lace=film+.67*noise+.38*bubbles-1.11;
-        float residue=smoothstep(-.075,.055,lace)*smoothstep(.08,.38,film);
-        diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.88,.99,.97),residue*.93);
+        float waterDepth=wash.r*1.6-.8+sea-bankPos.y;
+        float below=smoothstep(-.01,.16,waterDepth);
+        diffuseColor.rgb*=mix(vec3(1.),vec3(.42,.56,.67),tide*(1.-below));
+        roughnessFactor=mix(roughnessFactor,.26+.17*noise,tide*(1.-below));
+        // Light focused by the ripples moves across the submerged faces.
+        vec2 warp=texture2D(ripples,stoneUV*.16-drift*.08+clock*.013).rg-.5;
+        float rays=texture2D(foamMap,stoneUV*.226+warp*.054+drift*.019).a;
+        float rays2=texture2D(foamMap,stoneUV.yx*.275-warp*.048-clock*.018).a;
+        float focus=min(rays,rays2)+.32*max(rays,rays2);
+        diffuseColor.rgb*=1.+below*(.19+1.75*focus)*(1.-smoothstep(.64,2.4,waterDepth));
+        // Exposed bubbles cling to the beach rather than sliding with the sea.
+        vec3 pores=texture2D(foamMap,stoneUV*.71+.04*strata).rgb;
+        float film=tide*wash.b*(1.-below);
+        float edge=film+.43*noise+.21*pores.r+.16*pores.g-1.13;
+        float residue=max(smoothstep(-.034,.018,edge),pores.b*smoothstep(.34,.75,film));
+        diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.76,.97,1.),residue*.91);
       }`
       );
   };
@@ -182,30 +193,35 @@ function breakers(scene, uniforms) {
         gl_Position=projectionMatrix*viewMatrix*vec4(worldPos,1.);
       }`,
     fragmentShader: `
-      uniform sampler2D grain;
+      uniform sampler2D grain,foamMap,ripples;
+      uniform vec3 sunDir,sunLight,skyLight;
       uniform float clock;
       uniform vec2 drift,travel;
       varying vec3 worldPos;
       varying vec4 roll;
       void main(){
         vec2 p=worldPos.xz-drift*.53-worldPos.y*travel*1.16;
-        vec3 rough=texture2D(grain,p*.74).rgb-.5;
-        float bubbles=texture2D(grain,p*1.98+rough.rg*.045-clock*.06).b-.5;
+        vec3 rough=texture2D(ripples,p*.21).rgb-.5;
+        vec3 pools=texture2D(foamMap,p*.46+rough.rg*.064).rgb;
+        vec3 bubbles=texture2D(foamMap,p*.86-rough.rg*.03+clock*.043).rgb;
         vec3 N=normalize(cross(dFdx(worldPos),dFdy(worldPos)));
-        N=normalize(N+vec3(rough.r,.18*bubbles,rough.g)*.43);
-        float light=dot(N,normalize(vec3(-.86,.52,.32)));
+        N=normalize(N+vec3(rough.r,.18*rough.b,rough.g)*.43);
+        float light=dot(N,sunDir);
         float facing=max(0.,dot(N,normalize(cameraPosition-worldPos)));
         float rim=pow(1.-min(1.,facing),3.);
         float shade=smoothstep(-.32,.82,N.y+.35*light);
-        vec3 body=mix(vec3(.005,.20,.27),vec3(.027,.51,.55),shade);
-        body+=vec3(.15,.23,.24)*(.59*rim+rough.b*.76+.17*light);
-        float cap=smoothstep(.28,.45,roll.w);
-        float mass=roll.x*(.54+.23*roll.z)+.18*roll.z+.36*cap+rough.b*1.12+bubbles*.81;
-        float white=smoothstep(.31,.53,mass);
-        vec3 snow=mix(vec3(.31,.67,.73),vec3(.98,1.,.98),.22+.42*shade+.34*mass+bubbles*.33);
+        vec3 body=mix(vec3(.002,.161,.21),vec3(.007,.59,.56),shade);
+        body+=vec3(.1,.26,.24)*(.64*rim+rough.b*.48+.17*light);
+        float cap=smoothstep(.38,.455,roll.w);
+        float mass=roll.x*(.46+.24*roll.z)+.11*roll.z+.37*cap+rough.b*.5;
+        float white=smoothstep(.66,.735,mass+pools.r*.18+bubbles.g*.09);
+        white=max(white,max(bubbles.b,pools.r*.7)*smoothstep(.26,.65,mass));
+        body*=.65*skyLight+.39*sunLight;
+        vec3 snow=vec3(.90,.99,1.)*(vec3(.33,.46,.53)*skyLight+sunLight*(.44+.24*shade));
+        snow+=.33*sunLight*(1.-skyLight);
         vec3 col=mix(max(body,vec3(.0)),snow,white);
-        float alpha=smoothstep(.016,.52,roll.y)*smoothstep(.016,.31,roll.w+.115*bubbles+.055*white);
-        alpha*=.56+.44*white;
+        float alpha=smoothstep(.016,.52,roll.y)*smoothstep(.016,.24,roll.w+.05*rough.b+.055*white);
+        alpha*=.42+.58*white;
         if(alpha<.015) discard;
         gl_FragColor=vec4(col,alpha);
         #include <colorspace_fragment>
@@ -231,7 +247,7 @@ function breakers(scene, uniforms) {
 
 // A dense white sheet separates into tapered droplets and a soft veil.
 // Each billboard follows the same flight that transfers water on contact.
-function spray(scene, grain) {
+function spray(scene, { grain, sunLight, skyLight }) {
   const geo = new T.InstancedBufferGeometry();
   const quad = new T.PlaneGeometry(1, 1);
   geo.index = quad.index;
@@ -248,7 +264,7 @@ function spray(scene, grain) {
   const mat = new T.ShaderMaterial({
     transparent: true,
     depthWrite: false,
-    uniforms: { grain },
+    uniforms: { grain, sunLight, skyLight },
     vertexShader: `
       attribute vec4 origin,speed;
       varying vec2 coord;
@@ -259,9 +275,9 @@ function spray(scene, grain) {
         vec2 axis=normalize(vel+vec2(.0001,.0002));
         float age=origin.w, mist=step(speed.w,0.), radius=abs(speed.w);
         float sheet=1.-smoothstep(.04,.36,age);
-        float width=radius*(.65+2.25*sheet);
-        float len=width*(1.32+min(3.,.36*length(vel)));
-        vec2 size=mix(vec2(width,len),vec2(.35+age*.78,.43+age*.81),mist);
+        float width=radius*(.47+.31*sheet);
+        float len=width*(1.02+min(2.6,.37*length(vel)));
+        vec2 size=mix(vec2(width,len),vec2(.22+age*.75,.34+age*.75),mist);
         center.xy+=mat2(axis.y,-axis.x,axis.x,axis.y)*(position.xy*size);
         coord=uv-.5;
         info=vec3(age,mist,radius);
@@ -269,16 +285,22 @@ function spray(scene, grain) {
       }`,
     fragmentShader: `
       uniform sampler2D grain;
+      uniform vec3 sunLight,skyLight;
       varying vec2 coord;
       varying vec3 info;
       void main(){
         float age=info.x, mist=info.y;
         float n=texture2D(grain,coord*.79+info.z*10.+age*.18).b-.5;
-        float edge=length(coord*vec2(1.-coord.y*.87,1.))+.32*n;
-        float drop=(1.-smoothstep(.22,.48,edge))*(1.-smoothstep(.35,1.16,age))*.84;
-        float haze=(1.-smoothstep(.02,.53,edge))*(1.-smoothstep(.09,.9,age))*(.33+.53*n);
+        vec2 tip=coord;
+        float bias=sin(info.z*712.);
+        tip.x=tip.x*(1.-tip.y*(.69+.38*bias))+bias*.91*tip.y*tip.y;
+        float edge=length(tip)+.044*n;
+        float drop=(1.-smoothstep(.36,.425,edge))*(1.-smoothstep(.42,1.18,age));
+        float haze=(1.-smoothstep(.02,.53,edge+.3*n))*(1.-smoothstep(.09,.9,age))*(.16+.2*n);
         float alpha=mix(drop,haze,mist);
-        gl_FragColor=vec4(mix(vec3(.64,.9,.95),vec3(1.,.99,.91),.54+coord.y+n*.32),alpha);
+        float rim=smoothstep(.21,.29,edge)+smoothstep(-.12,.01,tip.y+bias*(.19+.41*tip.x));
+        vec3 ink=mix(vec3(.11,.7,.87),vec3(.87,.99,1.),clamp(rim+mist,.0,1.));
+        gl_FragColor=vec4(ink*(.44*skyLight+.7*sunLight),alpha);
         #include <colorspace_fragment>
       }`,
   });
@@ -297,7 +319,9 @@ function spray(scene, grain) {
   };
 }
 
-export function createWater(scene) {
+export function createWater(scene, sun) {
+  const ocean = new T.Group();
+  scene.add(ocean);
   const geo = new T.PlaneGeometry(2 * HALF, 2 * HALF, N - 1, N - 1).rotateX(-Math.PI / 2);
   const bytes = new Uint8Array(N * N * 4);
   const map = new T.DataTexture(bytes, N, N);
@@ -312,6 +336,13 @@ export function createWater(scene) {
       clock: { value: 0 },
       wind: { value: new T.Vector2() },
       grain: { value: grainTexture() },
+      foamMap: { value: foamTexture() },
+      ripples: { value: rippleTexture() },
+      sunDir: { value: new T.Vector3() },
+      sunLight: { value: new T.Color() },
+      skyLight: { value: new T.Color() },
+      mist: { value: scene.fog.color },
+      fire: { value: new T.Vector4() },
       drift: { value: new T.Vector2() },
     },
     vertexShader: `
@@ -332,72 +363,121 @@ export function createWater(scene) {
     }`,
     transparent: true,
     fragmentShader: `
-    uniform sampler2D surface,grain;
-    uniform float sea,clock;
-    uniform vec2 wind,drift;
+    uniform sampler2D surface,grain,ripples,foamMap,reflectedScene,bottom;
+    uniform float sea,clock,mirrorStrength;
+    uniform vec2 wind,drift,screenSize;
+    uniform vec3 sunDir,sunLight,skyLight,mist;
+    uniform vec4 fire;
+    uniform mat4 mirrorMatrix;
     varying vec3 worldPos;
     varying vec2 uv0;
     varying vec3 slope;
+
     void main(){
-      vec4 f=texture2D(surface,uv0);
+      vec4 field=texture2D(surface,uv0);
       float elev=worldPos.y-sea;
-      float depth=elev+3.-f.g*255./63.;
+      float depth=max(.0,elev+3.-field.g*255./63.);
       vec3 eye=normalize(cameraPosition-worldPos);
       float dist=length(cameraPosition-worldPos);
-      float breeze=smoothstep(.0,26.,length(wind));
+      float breeze=smoothstep(.0,24.,length(wind));
       vec2 dir=wind/max(length(wind),.01);
       vec2 p=worldPos.xz;
-      vec2 ripple=p-drift;
-      ripple+=dir*dot(ripple,dir)*.76;
-      vec3 fleck=texture2D(grain,ripple*.195).rgb-.5;
-      vec3 detail=texture2D(grain,(p-drift*.59)*.61+fleck.rg*.022).rgb-.5;
-      vec2 wavelet=(fleck.rg+.63*detail.gr)*(.034+.25*breeze);
+      vec2 flow=p-drift;
+      flow+=.64*dir*dot(flow,dir);
+      vec4 swell=texture2D(ripples,flow*.132+clock*vec2(.009,-.005))-.5;
+      vec4 chop=texture2D(ripples,(p.yx-drift.yx*.64)*.285+.058*swell.rg)-.5;
+      vec3 fleck=texture2D(grain,(p-drift*.81)*.336+chop.rg*.035).rgb-.5;
+      vec2 wavelet=(swell.rg+.74*chop.gr+.38*fleck.rg)*(.058+.38*breeze);
       vec3 normal=normalize(normalize(slope)+vec3(wavelet.x,0.,wavelet.y));
       float facing=clamp(dot(normal,eye),0.,1.);
-      vec3 reflected=reflect(-eye,normal);
-      vec3 sky=mix(vec3(.16,.42,.49),vec3(.95,.94,.79),smoothstep(.13,.25,reflected.y+fleck.b*.06));
-      sky=mix(sky,vec3(.14,.55,.9),smoothstep(.24,.9,reflected.y));
-      float fresnel=.055+.62*pow(1.-facing,3.);
-      vec3 sun=normalize(vec3(-.86,.42,.32));
-      float light=max(0.,dot(sun,reflected));
-      float flash=pow(light,128.)*.16+smoothstep(.997,.9999,light)*1.16;
-      float shallow=1.-smoothstep(.04,1.75,depth+.22*fleck.b);
-      vec3 deep=mix(vec3(.008,.21,.33),vec3(.006,.079,.19),smoothstep(1.5,3.6,depth));
-      vec3 water=mix(deep,vec3(.015,.53,.44),shallow);
-      float glow=smoothstep(-.09,.32,elev+.08*fleck.b);
-      water+=vec3(.014,.27,.25)*glow;
-      water*=.79+.24*dot(normal,sun)+.26*fleck.b+.12*detail.b;
-      water=mix(water,sky,fresnel)+flash*vec3(1.,.91,.69);
+      vec3 ray=reflect(-eye,normal);
+      vec2 perturb=(viewMatrix*vec4(normal.x,0.,normal.z,0.)).xy;
+      vec2 aspect=vec2(screenSize.y/screenSize.x,1.);
 
-      // Broken, curling paint shapes. The coarse mask is transported by
-      // the actual wash, finer edges undulate and dissolve independently.
-      vec2 eddy=texture2D(grain,p*.31+clock*.03).rg-.5;
-      vec2 wash=p-drift*.33+.17*normal.xz;
-      float broad=texture2D(grain,wash*.62+eddy*.045).b;
-      float grainy=texture2D(grain,p*1.75-vec2(clock*.14,0.)+eddy*.08).b;
-      float paint=.68*broad+.32*grainy;
-      float fringe=(1.-smoothstep(.0,.25,depth))*(.12+min(.42,breeze));
-      float whitecap=smoothstep(.125,.34,elev+breeze*.07)*(.47+.25*breeze)*(.63+.6*broad);
-      whitecap*=.4+.6*smoothstep(1.3,2.1,depth);
-      float coverage=max(f.b*.82+fringe*.72,whitecap)+.09*fleck.b;
-      float shape=min(coverage,.74)+paint*1.07-.94;
-      float lace=smoothstep(.0,.045,shape);
-      float foam=max(lace,.5*smoothstep(-.21,.04,shape))*smoothstep(.0,.13,coverage);
-      vec3 froth=mix(vec3(.39,.8,.82),vec3(.98,1.,.97),smoothstep(-.18,.15,shape)+.15*detail.b);
-      water=mix(water,froth,foam);
-      water=mix(water,vec3(.36,.64,.65),smoothstep(19.,61.,dist)*.66);
-      float alpha=max(max(foam,.94*fresnel),mix(.29,1.,smoothstep(.0,.95,depth)));
-      gl_FragColor=vec4(water,alpha);
+      // Bend the image of the beach, tapering distortion at the contact line.
+      // Absorb red first, then green. The visible bottom gives way to blue
+      // scatter over a longer optical path in deeper water and at low angles.
+      vec2 screen=gl_FragCoord.xy/screenSize;
+      float path=depth*inversesqrt(.4375+.5625*facing*facing);
+      vec2 bend=-perturb*aspect*min(.13,path*.84/max(2.,dist))*smoothstep(.0,.32,depth);
+      vec3 sand=pow(texture2D(bottom,screen+bend).rgb,vec3(2.2));
+      vec3 trans=exp(-path*vec3(3.35,1.22,.93));
+      float shallows=1.-smoothstep(.18,2.85,path+.32*swell.b+.16*chop.b);
+      vec3 scatter=mix(vec3(.002,.086,.222),vec3(.003,.39,.39),shallows);
+      float light=clamp(dot(normal,sunDir)*.78+.22,.0,1.);
+      float through=smoothstep(.02,.53,elev-.15*normal.y+.18*swell.b+.08)*(.5+.5*shallows);
+      vec3 tint=vec3(.27,.34,.43)*skyLight+sunLight*(.46+.47*light);
+      vec3 water=sand*trans+scatter*tint*(1.-trans);
+      water+=vec3(.0,.24,.21)*through*light*sunLight;
+
+      // Mirror real rocks, trees and sky, broken up by the two ripple scales.
+      // Reflector includes its own rotation and translation in this matrix.
+      vec4 projected=mirrorMatrix*vec4(p.x,-p.y,0.,1.);
+      vec2 uv=projected.xy/max(.01,projected.w)+perturb*aspect*.135;
+      float border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+      vec3 sky=mix(mist,skyLight*vec3(.085,.42,.86),smoothstep(.08,.75,ray.y));
+      vec3 env=texture2D(reflectedScene,uv).rgb;
+      env=mix(sky,min(env,vec3(1.3))*vec3(.54,.87,1.),mirrorStrength*smoothstep(.0,.05,border));
+      float fresnel=.048+.56*pow(1.-facing,4.35);
+      fresnel+=.22*(1.-smoothstep(.0,.27,env.g));
+      water=mix(water,env,fresnel);
+
+      // Thin islands, then a smaller lace web and independent bubble trails.
+      // The centre of each band is denser than either dissolving edge.
+      vec2 curls=swell.rg*.105+chop.gr*.043;
+      vec2 wash=p-drift*.3+.15*normal.xz;
+      vec3 pools=texture2D(foamMap,wash*.32+curls).rgb;
+      vec3 lace=texture2D(foamMap,(p+drift*.14)*.59-curls*.59).rgb;
+      float patches=texture2D(grain,wash*.344+curls*.34).b;
+      float fringe=1.-smoothstep(.024,.158,depth+.093*(patches-.5));
+      float windward=dot(normal.xz,dir);
+      float cap=smoothstep(.165,.405,elev+.08*breeze+.16*windward);
+      float foam=max(field.b*.83,fringe*(.29+.48*breeze));
+      foam=max(foam,cap*(.37+.23*breeze)*smoothstep(.68,1.8,depth));
+      float film=foam+patches*.39+swell.b*.14;
+      float body=smoothstep(.94,1.01,film+.19*pools.r+.084*lace.g);
+      float net=smoothstep(.86,.95,film+.34*pools.r+.12*lace.r)*pools.r;
+      float beads=max(lace.b,pools.b)*smoothstep(.44,.8,film);
+      float froth=max(max(body,.78*net),beads);
+      float under=smoothstep(.62,.95,film+.25*lace.g)*.43;
+      vec3 foamLight=vec3(.25,.36,.44)*skyLight+sunLight*(.46+.39*light+.32*(1.-skyLight));
+      water=mix(water,vec3(.18,.73,.77)*foamLight,under);
+      water=mix(water,vec3(.91,.995,1.)*foamLight,froth);
+
+      // Reflected discs and a wider halo, only on facets facing each light.
+      float spec=max(.0,dot(ray,sunDir));
+      float glitter=pow(spec,165.)*.32+pow(spec,1260.)*2.45;
+      // Sparkle on small wavelets crossing the sun path. Each luminous
+      // point has a tight core and a weaker halo, with no screen-space grid.
+      vec2 grid=(p-drift*.53)*3.3+swell.rg*.43;
+      vec2 hash=fract(sin(floor(grid)*mat2(31.3,17.1,19.5,53.8))*15487.8);
+      vec2 delta=fract(grid)-(.15+.7*hash);
+      float focus=pow(spec,17.);
+      float variation=fract(hash.x*37.+hash.y*23.);
+      float twinkle=smoothstep(.29,.94,focus+chop.b*.77)*smoothstep(.51,.89,variation);
+      float r2=dot(delta,delta)/clamp(.092*dist,.58,1.65);
+      float sparkle=(3.8*exp(-r2*196.)+.69*exp(-r2*38.))*twinkle;
+      vec3 glintColor=sunLight*(1.+1.78*(1.-skyLight.g));
+      water+=glintColor*(glitter+sparkle)*(.7+.3*light)*(1.-.91*froth)*smoothstep(.0,.14,depth);
+      vec3 ember=fire.xyz-worldPos;
+      float hot=max(0.,dot(ray,normalize(ember)));
+      water+=vec3(1.,.32,.035)*fire.w*(.14+pow(hot,32.)*3.)/(1.+dot(ember,ember));
+      water=mix(water,mist,smoothstep(20.,72.,dist)*.31);
+      gl_FragColor=vec4(water,1.);
       #include <colorspace_fragment>
     }`,
   });
   const lake = new T.Mesh(geo, material);
   lake.renderOrder = -2;
-  scene.add(lake);
-  const updateBreakers = breakers(scene, material.uniforms);
-  const updateSpray = spray(scene, material.uniforms.grain);
+  ocean.add(lake);
+  captureCoast(lake, ocean);
+  const updateBreakers = breakers(ocean, material.uniforms);
+  const updateSpray = spray(ocean, material.uniforms);
+  const updateSplashes = createSplashes(ocean, material.uniforms);
   const update = (sim) => {
     const { waves, foam, wet } = sim.surf;
+    const pit = sim.brazier.center;
+    material.uniforms.fire.value.set(pit.x, pit.y + 0.72, pit.z, sim.brazier.burning ? 1 : 0);
     material.uniforms.clock.value = sim.time;
     material.uniforms.wind.value.set(waves.breeze.x, waves.breeze.z);
     material.uniforms.drift.value.set(waves.drift.x, waves.drift.z);
@@ -408,7 +488,13 @@ export function createWater(scene) {
     }
     map.needsUpdate = true;
     updateBreakers(waves);
+    updateSplashes(sim.surf.splashes);
     updateSpray(sim.surf.drops);
+  };
+  update.light = (sky) => {
+    material.uniforms.sunDir.value.copy(sun.position).sub(sun.target.position).normalize();
+    material.uniforms.sunLight.value.copy(sun.color).multiplyScalar(sun.intensity / 2.36);
+    material.uniforms.skyLight.value.setHex(sky.fill);
   };
   update.wet = (mat) => wetShore(mat, material.uniforms);
   return update;

@@ -3,7 +3,7 @@ import { Vector3 } from 'three';
 import Ammo from './physics.mjs';
 import { Environment, STEP, thermal, exchange, randomStream } from '../environment-model.js';
 import { SEA, bed, beach, sample as atBed } from '../environment-coast.js';
-import { MAX_SPRAY, Surf } from '../environment-surf.js';
+import { MAX_SPRAY, MAX_SPLASHES, Surf } from '../environment-surf.js';
 import {
   obstacle,
   pose,
@@ -179,6 +179,7 @@ function exercise(hz) {
             sim.particles.length,
             sim.surf.waves.at(-6, 20.7),
             sim.surf.drops.length,
+            sim.surf.splashes.map((s) => [s.x, s.z, s.age, s.seed, s.drift.x, s.drift.z]),
             sim.brazier.wetness,
             ...sim.posts.map((p) => p.wetness),
           ]);
@@ -205,7 +206,7 @@ const baseline = exercise(60);
 for (const hz of [30, 120]) assert.deepEqual(exercise(hz), baseline, 'same events at ' + hz + ' fps');
 const fresh = new Environment(Ammo);
 assert.ok(fresh.brazier.burning && fresh.posts.every((p) => !p.wetness));
-assert.ok(!fresh.surf.drops.length && !fresh.surf.foam.some(Boolean));
+assert.ok(!fresh.surf.drops.length && !fresh.surf.splashes.length && !fresh.surf.foam.some(Boolean));
 assert.equal(fresh.physics.free.length, 0);
 assert.ok(fresh.crates.every((t) => !t.wetness && !t.burning && !t.heat));
 assert.equal(fresh.particles.length, 0);
@@ -233,6 +234,13 @@ function coast(speed, bearing, steps, check) {
     for (let i = 0; i < steps; i++) {
       sim.step();
       assert.ok(sim.surf.drops.length <= MAX_SPRAY);
+      assert.ok(sim.surf.splashes.length <= MAX_SPLASHES);
+      for (const s of sim.surf.splashes) {
+        assert.ok(s.age < s.duration && s.seed >= 0 && s.seed < 1);
+        if (s.age === 0)
+          assert.ok(sim.surf.impacts.some((h) => h.x === s.x && h.y === s.y && h.z === s.z),
+            'illustration begins at a true surface contact');
+      }
       check(sim);
     }
   } finally {
@@ -269,6 +277,8 @@ let stranded = [];
 coast(12, 0, 180, (sim) => {
   const { waves, foam, wet } = sim.surf;
   if (sim.tick === 48) {
+    assert.ok(sim.surf.splashes.some((s) => s.age > 0.1 && s.drift.z < 0),
+      'spray sheet develops and leans downwind');
     let curling = false, plunging = false;
     waves.crests((a, b) => {
       for (const [x, z, y, roll, fall] of [a, b]) {
@@ -327,6 +337,7 @@ coast(0, 0, 480, (sim) => {
   }
   if (sim.tick === 480) {
     assert.ok(sim.surf.waves.strength < 0.005 && sim.surf.drops.length === 0, 'surf settles after calm');
+    assert.equal(sim.surf.splashes.length, 0, 'no impact sheets left after calm');
     sim.surf.waves.crests(() => assert.fail('calm water should have no rolling lips'));
     assert.ok(sim.surf.foam.every((f) => f < 0.25), 'residual foam dissipates');
     assert.ok(
@@ -339,6 +350,7 @@ coast(0, 0, 480, (sim) => {
 function launchSpeed(rough) {
   const surf = new Surf(windVector(0, 12), randomStream(42));
   surf.burst(0, SEA, 20, 0, -1, rough, 0.65, 0.3);
+  assert.equal(surf.splashes.length, rough ? 1 : 0, 'only a hard impact launches a sheet');
   return Math.max(...surf.drops.map((drop) => drop.vel.y));
 }
 assert.ok(launchSpeed(1) > 2 * launchSpeed(0), 'steep rock throws a higher plume than sand');

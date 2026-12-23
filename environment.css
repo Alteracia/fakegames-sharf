@@ -153,7 +153,8 @@ dialog,
   border-radius: 50%;
 }
 .utilities button:hover,
-#home:hover {
+#home:hover,
+#lighting:hover {
   background: #34504a;
 }
 .camera {
@@ -172,6 +173,17 @@ dialog,
 }
 .camera-menu span:first-child {
   color: var(--gold);
+}
+#lighting {
+  white-space: nowrap;
+}
+@media (max-width: 370px) {
+  #lightName {
+    display: none;
+  }
+  #lighting {
+    padding: 0 9px;
+  }
 }
 .camera-menu span:last-child svg {
   width: 14px;

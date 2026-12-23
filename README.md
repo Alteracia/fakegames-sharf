@@ -11,7 +11,8 @@ Use Node.js 22 or later. Run `npm ci` once, then `npm start` and open [the local
 1. **North Shore** opens with wind from 0° at 12 m/s. Watch the water split around the rocks, leaving dark wet bands as the foam recedes. The readout shows the brazier and the average wetness of the two posts.
 2. Press **G** as a crest approaches the rocks. Fine mist blows inland and larger drops fall sooner. Enough spray can extinguish the fire. A gust between breakers can miss. For a repeatable example, press **R** and trigger a gust about one second later at normal speed.
 3. Choose **Breakers** and press **T** for half speed. Watch the crest curl forward, spill into the shallows and throw a fan of spray against the steep rock. Foam drifts back with the water and leaves thin patches on wet sand. Press **T** twice more to return to normal speed. Pause with **Space** and press **.** to follow a splash one step at a time.
-4. Reset, turn the wind to **180°** and allow 3–5 seconds for the old swells to fade. Try another gust. The strongest surf now hits the south shore. Choose **Calm** to let the water settle.
+4. While paused, press **L** or click **Daylight** to compare the same wave at sunset and in moonlight. Orbit down toward the water to see reflections stretch across the ripples. From above, look for moving bands of light on the sand and submerged rocks.
+5. Resume, reset, turn the wind to **180°** and allow 3–5 seconds for the old swells to fade. Try another gust. The strongest surf now hits the south shore. Choose **Calm** to let the water settle.
 
 ## Explore the meadow
 
@@ -29,6 +30,7 @@ Use Node.js 22 or later. Run `npm ci` once, then `npm start` and open [the local
 | Fly | WASD moves the camera. Q/E moves down/up. Hold Shift to speed up. Drag to look and scroll to move closer. |
 | Focus and orbit | Select an object in the scene or camera menu. Drag to orbit and scroll to zoom. Esc releases focus. Home restores the overview. |
 | Wind field | **I** or **V** shows local wind arrows and blue shelter markers. Longer arrows mean stronger wind. Use the height selector to isolate a layer. |
+| Lighting | **L** cycles through daylight, sunset and moonlight without advancing the simulation. |
 | Playback | Space pauses. **T** cycles 1×, 0.5× and 0.25×. A period advances one step. Camera controls stay active while paused. |
 | Reset | **R** restores all props, temperatures, moisture, sound and particles. The camera mode and steady wind settings remain. |
 | Interface | **H** hides or restores the interface. **?** opens the guide. The wind icon toggles the controls on small screens. |
@@ -38,6 +40,8 @@ Use Node.js 22 or later. Run `npm ci` once, then `npm start` and open [the local
 - `environment-wind.js` combines the steady wind and gust as vectors. A ray toward the wind source tests oriented boxes. A wall shelters roughly 1.25 times its height, with a short return to full speed. Flow bends near the sides and top. Low debris and small rocks provide no shelter, but still stop particles.
 - `environment-coast.js` stores the beach and the rock faces on a 20 cm grid. In `environment-surf.js`, incoming waves slow and steepen in shallower water. A steep face struck by a fast-rising wave throws a taller fan of spray. Airborne drops share the fountain’s wetting and cooling rules. Foam drifts with the wash until the water retreats, then fades on the exposed surface.
 - `environment-water.js` follows each crest with a curved sheet that folds forward and drops into the shallows. The overhang is visual. Collisions use the underlying wave height and the current faces of obstacles, even outside the camera view. The demo omits volumetric fluid flow, flooding and floating debris.
+- `environment-water-maps.js` generates seamless ripples, foam pools, fine bubbles and light patterns. The water refracts the visible scene and distorts a lower-resolution reflection taken at mean sea level. Depth controls how much of the seabed shows through.
+- `environment-splash.js` wraps two illustrated spray shapes around the impact point. Wave speed sets the height, the rock face sets the angle and wind bends the tips. The painted sheets and expanding rings are visual effects. The individual droplets carry water to the shore and fire.
 - `environment-model.js` advances the scene at 60 fixed steps per second. It samples forces across the gate and tree crowns. Particles test their paths against the previous and current poses of obstacles. The first contact applies water or heat. Wet surfaces resist ignition and heat dries them. The chime uses coupled pendulums.
 - `environment-physics.js` uses Ammo/Bullet for loose panels, trunks and crowns. The wind, overlay and contact tests follow the pieces. `environment-scene.js` and `environment-landscape.js` draw the scene. The camera, playback and synthesized chime sound live in `environment-app.js`.
 - This is a stylized demonstration. The model approximates deflection, collisions, material temperatures and structural loads. The background hills and distant trees are scenery. The fabric uses a flexible mesh and a simplified contact surface. There is no pressure solver or fuel depletion.

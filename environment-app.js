@@ -17,6 +17,9 @@ const icons = {
   mute: 'M3 9H7L12 5V19L7 15H3ZM16 9L22 15M22 9L16 15',
   down: 'M5 9L12 16 19 9',
   home: 'M3 11L12 3 21 11M5 10V21H19V10M10 21V14H14V21',
+  day: 'M17 12a5 5 0 1 1-10 0a5 5 0 1 1 10 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2',
+  dusk: 'M2 17h20M6 21h12M6 14a6 6 0 0 1 12 0M12 2v3M3 6l2 2M19 8l2-2',
+  moon: 'M20.5 14A9 9 0 0 1 10 3.5a9.1 9.1 0 1 0 10.5 10.5ZM18 3v6m-3-3h6',
   wind: 'M2 8H13C21 8 14 -1 11 4 M5 12H20C25 12 22 5 20 8M2 16H13C20 16 14 24 11 20',
   layers: 'M2 8L12 3 22 8 12 13ZM2 12L12 17 22 12M2 16L12 21 22 16',
 };
@@ -33,7 +36,19 @@ renderer.toneMappingExposure = 1.01;
 
 const Ammo = await window.Ammo({ locateFile: (name) => '/addons/libs/' + name });
 let sim = new Environment(Ammo);
-const { scene, picks, draw } = createScene(sim);
+const { scene, picks, draw, setLighting } = createScene(sim);
+const lighting = [['day', 'Daylight'], ['dusk', 'Sunset'], ['moon', 'Moonlight']];
+let lightIndex = 0;
+function changeLighting(next) {
+  lightIndex = next;
+  const [id, label] = lighting[next];
+  icon($('lightIcon'), id);
+  $('lightName').textContent = label;
+  $('lighting').setAttribute('aria-label', 'Change lighting, currently ' + label);
+  setLighting(id);
+}
+changeLighting(0);
+$('lighting').onclick = () => changeLighting((lightIndex + 1) % lighting.length);
 const camera = new T.PerspectiveCamera(43, 1, 0.045, 240);
 camera.rotation.order = 'YXZ';
 const controls = new OrbitControls(camera, canvas);
@@ -466,6 +481,7 @@ const actions = {
   KeyR: 'reset',
   Period: 'step',
   KeyT: 'rate',
+  KeyL: 'lighting',
   KeyI: 'overlay',
   KeyV: 'overlay',
   Home: 'home',
@@ -534,6 +550,7 @@ function frame(now) {
   // Keep the camera live while paused, without re-drawing a stationary scene.
   const state = [
     sim.tick,
+    lightIndex,
     wind.bearing,
     wind.speed,
     $('overlay').checked,

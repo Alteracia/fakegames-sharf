@@ -468,10 +468,31 @@ function streamers(scene) {
   };
 }
 
+// The same source drives illumination on land, the disc in the sky and
+// specular colour on the water. Presets don't change the simulation clock.
+const skies = {
+  day: {
+    direction: [-11, 16, 8], light: 0xffedcc, intensity: 2.36,
+    fill: 0xf3fcff, ground: 0x839871, horizon: 0xfff0d7, zenith: 0x58bbec,
+    mist: 0xc3e6ee, distance: 0xffffff,
+  },
+  dusk: {
+    direction: [-12, 4.5, 16], light: 0xffc47a, intensity: 2.9,
+    fill: 0xe7b3b0, ground: 0x986577, horizon: 0xffb977, zenith: 0x865ea8,
+    mist: 0xffaa74, distance: 0xf6a690,
+  },
+  moon: {
+    direction: [-14, 6, 14], light: 0x94d4ff, intensity: 0.94,
+    fill: 0x4561a3, ground: 0x294678, horizon: 0x1e4886, zenith: 0x080e33,
+    mist: 0x1c4897, distance: 0x415ea0,
+  },
+};
+
 export function createScene(model) {
   const scene = new T.Scene(),
     rng = randomStream(172);
-  scene.add(new T.HemisphereLight(0xf3fcff, 0x839871, 1.3));
+  const fill = new T.HemisphereLight(0xf3fcff, 0x839871, 1.3);
+  scene.add(fill);
   const sun = add(scene, new T.DirectionalLight(0xffedcc, 2.36), -11, 16, 8);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
@@ -479,7 +500,17 @@ export function createScene(model) {
   Object.assign(sun.shadow.camera, { left: -25, right: 25, top: 25, bottom: -25, near: 0.1, far: 70 });
   sun.shadow.normalBias = 0.018;
   sun.shadow.bias = -0.00015;
-  const grass = landscape(scene);
+  const { grass, setSky } = landscape(scene, sun);
+  function setLighting(id) {
+    const sky = skies[id];
+    sun.position.fromArray(sky.direction).normalize().multiplyScalar(34);
+    sun.color.setHex(sky.light);
+    sun.intensity = sky.intensity;
+    fill.color.setHex(sky.fill);
+    fill.groundColor.setHex(sky.ground);
+    scene.fog.color.setHex(sky.mist);
+    setSky(sky);
+  }
   const overlay = windOverlay(scene),
     particles = makeParticles(scene),
     ribbons = streamers(scene);
@@ -594,5 +625,5 @@ export function createScene(model) {
     ribbons(sim);
     overlay(sim, debug, height);
   }
-  return { scene, picks, draw };
+  return { scene, picks, draw, setLighting };
 }
