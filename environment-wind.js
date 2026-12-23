@@ -85,6 +85,17 @@ export function firstContact(a, b, solids, owner) {
     time = Infinity;
   for (const o of solids) {
     if (o === owner || o.solid === false) continue;
+    // Most sea spray is metres away from the props. For a box with no
+    // rotation during this step, reject a segment wholly outside the same
+    // side of its bounding sphere before transforming either endpoint.
+    // Rotating debris still needs the two local poses below.
+    if (o.prevInverse.equals(o.inverse)) {
+      const r = o.radius;
+      const ax = a.x - o.previous.x, bx = b.x - o.center.x;
+      if ((ax > r && bx > r) || (ax < -r && bx < -r)) continue;
+      const az = a.z - o.previous.z, bz = b.z - o.center.z;
+      if ((az > r && bz > r) || (az < -r && bz < -r)) continue;
+    }
     p.subVectors(a, o.previous).applyQuaternion(o.prevInverse);
     d.subVectors(b, o.center).applyQuaternion(o.inverse).sub(p);
     const t = intersect(p, d, o.half, 1);

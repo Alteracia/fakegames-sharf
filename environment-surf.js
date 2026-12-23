@@ -7,43 +7,72 @@ const { clamp, smoothstep } = MathUtils;
 const DIRECTIONS = 16,
   TAU = 2 * PI;
 const INITIAL_SPRAY = 1700;
-export const MAX_SPRAY = INITIAL_SPRAY + 768;
+export const MAX_SPRAY = INITIAL_SPRAY + 1600;
 export const MAX_SPLASHES = 192;
 
-// Each band fans out from the incident face. Its outer lobes spread
-// further, rise less and return sooner. Do not consume the spray RNG here.
-const bands = [
-  // count, half angle, relative height, reach, delay
-  [3, 1.14, 1, 0.89, 0.04],
-  [5, 1.53, 0.64, 1.17, 0.015],
-  [5, 1.86, 0.34, 1.32, 0],
-];
-export const LOBES = bands.reduce((sum, band) => sum + band[0], 0);
+// Sample a single waterline on both sides of the contact. Advance along the
+// tangent, then project back toward the flooded edge of the rock. Limit the
+// turn so the two ends of the sheet cannot wrap back through each other.
+export const SHEET_COLUMNS = 49;
+const middle = (SHEET_COLUMNS - 1) / 2;
 
-function crown(s) {
-  const scale = min(1.18, 0.19 + s.jet * 0.076);
-  const lift = min(1.86, 0.016 * s.jet * s.jet);
-  const lobes = [];
-  for (const [count, angle, height, reach, delay] of bands) {
-    for (let i = 0; i < count; i++) {
-      const u = 2 * i / (count - 1) - 1;
-      const phase = TAU * s.seed + lobes.length * 2.4;
-      const yaw = angle * u + 0.21 * sin(phase) + 0.16 * sin(s.seed * TAU);
-      const h = lift * height * (1 - 0.27 * u * u) * (0.86 + 0.3 * sin(phase * 2.3));
-      const life = Math.sqrt(8 * h / 9.81) + 0.085;
-      const start = delay + 0.016 * (1 + sin(phase * 3));
-      lobes.push({
-        dx: -s.nx * cos(yaw) + s.nz * sin(yaw),
-        dz: -s.nz * cos(yaw) - s.nx * sin(yaw),
-        reach: scale * reach * (1 + 0.18 * cos(phase * 3.2)),
-        width: scale * (0.21 + 0.106 * reach) * (1 + 0.22 * sin(phase)),
-        phase, h, start, life, split: 0.45 + 0.085 * sin(phase * 1.6),
-        root: new Vector3(), tip: new Vector3(), velocity: new Vector3(), t: 0,
-      });
-      s.duration = max(s.duration, start + life);
+function traceEdge(s, span) {
+  const edge = [];
+  const step = span / middle;
+  const start = Math.atan2(-s.nz, -s.nx);
+  edge[middle] = { x: s.x, z: s.z };
+  for (const sign of [-1, 1]) {
+    let x = s.x, z = s.z, angle = start;
+    for (let j = 1; j <= middle; j++) {
+      x -= sign * step * sin(angle);
+      z += sign * step * cos(angle);
+      if (!s.owner) {
+        const gx = sample(bed, x - CELL, z) - sample(bed, x + CELL, z);
+        const gz = sample(bed, x, z - CELL) - sample(bed, x, z + CELL);
+        const slope = hypot(gx, gz) / (2 * CELL);
+        if (slope > 0.17) {
+          const turn = Math.atan2(gz * cos(angle) - gx * sin(angle), gx * cos(angle) + gz * sin(angle));
+          const bend = angle - start + clamp(turn * 0.33, -0.15, 0.15);
+          angle = start + clamp(bend, -1.65, 1.65);
+          const correction = clamp((sample(bed, x, z) - s.y) / slope, -0.42 * step, 0.42 * step);
+          x += cos(angle) * correction;
+          z += sin(angle) * correction;
+        }
+      }
+      edge[middle + j * sign] = { x, z };
     }
   }
-  return lobes;
+  return edge;
+}
+
+function makeSheet(s) {
+  const span = min(1.35, 0.34 + s.jet * 0.098);
+  const height = min(1.44, 0.013 * s.jet * s.jet);
+  const edge = traceEdge(s, span);
+  const phase = TAU * s.seed;
+  return edge.map(({ x, z }, i) => {
+    const u = (i - middle) / middle;
+    // Average the local tangent across several grid samples to keep the
+    // outward roll continuous across the low-poly facets.
+    const a = edge[max(0, i - 7)], b = edge[min(i + 7, SHEET_COLUMNS - 1)];
+    const arc = Math.atan2(a.x - b.x, b.z - a.z);
+    const yaw = arc + 0.32 * u;
+    const swell = sin(5.3 * u + phase) + 0.51 * sin(11 * u - 2 * phase);
+    const fray = sin(18 * u + phase) + 0.63 * cos(29 * u - 3 * phase);
+    const envelope = 1 - smoothstep(Math.abs(u), 0.37, 1);
+    const h = height * (0.82 + 0.155 * swell + 0.074 * fray) * envelope;
+    const start = Math.abs(u) * span * 0.16 + 0.018 * (1.55 + swell);
+    const life = 0.23 + Math.sqrt(8 * h / 9.81) * 0.84;
+    s.duration = max(s.duration, start + life);
+    const root = new Vector3(x, s.y, z);
+    return {
+      x, z, dx: cos(yaw), dz: sin(yaw), h, start, life, t: 0,
+      reach: span * (0.43 + 0.047 * swell + 0.033 * fray) * (0.4 + 0.6 * envelope),
+      split: 0.392 + 0.049 * swell + 0.043 * fray,
+      emit: envelope > 0.25 && sin(41 * u + 2 * phase) > -0.48,
+      root, tip: root.clone(), velocity: new Vector3(),
+    };
+  });
 }
 
 const shelf = [];
@@ -418,13 +447,11 @@ export class Surf {
     // Track the lip in simulation time so droplets separate from the same
     // place and at the same instant at every display rate.
     if (rough > 0.26 && jet > 2.5 && this.splashes.length < MAX_SPLASHES) {
-      const seed = sin(x * 58.73 + z * 37.17 + y * 23.5) * 317.89;
-      const splash = {
-        x, y, z, nx, nz, jet, age: 0, seed: seed - Math.floor(seed),
-        duration: 0, drift: new Vector3(), owner,
-      };
-      splash.lobes = crown(splash);
-      this.splashes.push(splash);
+      // One breaker can touch several grid cells on the same rock. Keep
+      // the local spray but let the first sheet cover neighbouring hits.
+      const covered = this.splashes.some((s) => s.owner === owner && s.age < 0.56 &&
+        s.edge.some((p) => (p.x - x) ** 2 + (p.z - z) ** 2 < 0.31));
+      if (!covered) this.startSheet(x, y, z, nx, nz, jet, owner);
     }
     for (let j = 0; j < count && this.drops.length - this.lipDrops < INITIAL_SPRAY; j++) {
       // The centre of the fan shoots up the face. The edges peel out
@@ -453,46 +480,64 @@ export class Surf {
         if (!shoreline[k]) this.offshoreFoam.add(k);
       }
   }
-  advanceCrowns(wind, dt) {
+  startSheet(x, y, z, nx, nz, jet, owner) {
+    const seed = sin(x * 58.73 + z * 37.17 + y * 23.5) * 317.89;
+    const splash = {
+      x, y, z, nx, nz, jet, age: 0, seed: seed - Math.floor(seed),
+      duration: 0, drift: new Vector3(), owner,
+    };
+    splash.edge = makeSheet(splash);
+    this.splashes.push(splash);
+  }
+  shed(s, p) {
+    // Water leaves the breaking edge with its velocity. Fine spray couples
+    // more strongly to the wind and disperses while heavier beads fall back.
+    const phase = sin(117 * p.split);
+    const count = phase > 0.28 ? 4 : 3;
+    for (let j = 0; j < count && this.lipDrops < MAX_SPRAY - INITIAL_SPRAY; j++) {
+      const fine = j === 1;
+      const vel = p.velocity.clone();
+      const push = 0.08 + j * 0.32;
+      const shear = sin(185 * p.split + j * 2.4) * 1.18;
+      vel.x += p.dx * push - p.dz * shear;
+      vel.z += p.dz * push + p.dx * shear;
+      vel.y = vel.y * 0.61 + 1.22 + j * 0.59 + 0.83 * phase;
+      if (fine) vel.y += 0.9;
+      const size = (0.077 + 0.023 * phase) * (j ? 0.53 : 1);
+      const pos = p.tip.clone();
+      this.drops.push({ pos, prev: pos.clone(), vel, age: 0, size, owner: s.owner, fine, fromLip: true });
+      this.lipDrops++;
+    }
+  }
+  advanceSheets(wind, dt) {
     for (let i = this.splashes.length - 1; i >= 0; i--) {
       const s = this.splashes[i];
       s.age += dt;
-      s.drift.addScaledVector(wind, dt * min(0.072, s.age * 0.21));
-      for (const l of s.lobes) {
-        const before = l.t;
-        if (before >= 1 || s.age <= l.start) continue;
-        const t = l.t = min(1, (s.age - l.start) / l.life);
-        const { dx, dz, root, tip, velocity } = l;
-        const base = 0.08 + l.reach * (0.09 + 0.29 * t);
-        root.set(s.x + dx * base, 0, s.z + dz * base);
-        root.y = this.waves.at(root.x, root.z) - 0.085;
-        const reach = 0.08 + l.reach * (0.11 + 1.43 * t - 0.4 * t * t);
-        const sweep = l.width * sin(l.phase * 4.7) * smoothstep(t, 0, 0.65);
-        const drift = min(0.54, l.h * 0.41) * smoothstep(t, 0, 0.53);
+      s.drift.addScaledVector(wind, dt * min(0.054, s.age * 0.19));
+      for (const p of s.edge) {
+        const { dx, dz, root, tip, velocity } = p;
+        const before = p.t;
+        if (before >= 1) continue;
+        const t = p.t = clamp((s.age - p.start) / p.life, 0, 1);
+        const turn = smoothstep(t, 0.13, 0.63);
+        const fall = smoothstep(t, 0.46, 1);
+        const base = 0.052 + p.reach * (0.07 + 0.45 * fall);
+        root.set(p.x + dx * base, 0, p.z + dz * base);
+        root.y = this.waves.at(root.x, root.z) - 0.09;
+        const reach = 0.052 + p.reach * (0.07 + 0.52 * t + 0.68 * turn);
         velocity.copy(tip);
-        tip.set(s.x + dx * reach - dz * sweep, s.y + 4 * l.h * t * (1 - t), s.z + dz * reach + dx * sweep);
-        tip.addScaledVector(s.drift, drift);
+        tip.set(p.x + dx * reach, 0, p.z + dz * reach);
+        tip.addScaledVector(s.drift, min(0.59, p.h * 0.64) * smoothstep(t, 0, 0.49));
         const level = this.waves.at(tip.x, tip.z);
-        tip.y += (level - s.y - 0.14) * smoothstep(t, 0.54, 1);
-        if (before) velocity.subVectors(tip, velocity).divideScalar(dt);
-        if (before < l.split && t >= l.split && tip.y > max(level, sample(bed, tip.x, tip.z))) {
-          // A heavy bead takes the velocity of the lip and a smaller one
-          // peels away faster. Both enter the normal wind/contact solver.
-          for (let j = 0; j < 2 && this.lipDrops < MAX_SPRAY - INITIAL_SPRAY; j++) {
-            const vel = velocity.clone();
-            vel.x += dx * (0.22 + 0.7 * j);
-            vel.z += dz * (0.22 + 0.7 * j);
-            vel.y += 0.22 + 0.85 * j;
-            const size = l.width * (j ? 0.19 : 0.35);
-            this.drops.push({ pos: tip.clone(), prev: tip.clone(), vel, age: 0, size,
-              owner: s.owner, fine: false, fromLip: true });
-            this.lipDrops++;
-          }
-        }
-        if (t > 0.5 && tip.y <= level) {
-          this.aerate(tip.x, tip.z, 0.19 + l.width * 0.72, 0.92);
-          this.aerate(root.x, root.z, 0.12 + l.width, 0.86);
-          l.t = 1;
+        const arch = 4 * p.h * t * (1 - t);
+        tip.y = level - 0.065 + arch * (1 - 0.46 * turn);
+        if (before > 0) velocity.subVectors(tip, velocity).divideScalar(dt);
+        if (p.emit && before < p.split && t >= p.split && tip.y > max(level, sample(bed, tip.x, tip.z)))
+          this.shed(s, p);
+        if (!p.landed && t > 0.5 && tip.y <= level && p.h > 0.06) {
+          p.landed = true;
+          this.aerate(tip.x, tip.z, 0.18 + p.h * 0.13, 0.86);
+          this.aerate(root.x, root.z, 0.22, 0.79);
         }
       }
       if (s.age >= s.duration) this.splashes.splice(i, 1);
@@ -541,13 +586,18 @@ export class Surf {
           break;
         }
       }
-      if (contact && !landed && contact.hit !== d.owner) contact.hit.water += fine ? 0.018 : 0.075;
+      if (contact && !landed && contact.hit !== d.owner) {
+        // Lip fragments divide the water in a strip of the sheet. Use their
+        // relative volumes so finer breakup doesn't multiply the wetting.
+        const water = fine ? 0.018 : 0.075;
+        contact.hit.water += d.fromLip ? water * (d.size / 0.125) ** 3 : water;
+      }
       if (landed || contact || d.age > 1.8) {
         if (d.fromLip) this.lipDrops--;
         drops[i] = drops[drops.length - 1];
         drops.pop();
       }
     }
-    this.advanceCrowns(sim.wind.velocity, dt);
+    this.advanceSheets(sim.wind.velocity, dt);
   }
 }

@@ -279,18 +279,27 @@ function spray(scene, { grain, sunLight, skyLight }) {
   }
   const mist = batch(new T.PlaneGeometry(1, 1), `
     varying vec2 coord;
+    varying float seed, veil;
     void main() {
       age=origin.w;
       coord=uv-.5;
+      seed=abs(speed.w)*61.;
+      veil=step(speed.w,0.);
       vec4 center=modelViewMatrix*vec4(origin.xyz,1.);
-      center.xy+=position.xy*(vec2(.22,.34)+age*.75);
+      vec2 vel=(modelViewMatrix*vec4(speed.xyz,0.)).xy;
+      vec2 axis=normalize(vel+vec2(.0001,.0002));
+      vec2 size=vec2(.2,.34)+age*vec2(.82,1.05);
+      size+=veil*vec2(.18,.24);
+      center.xy+=mat2(axis.y,-axis.x,axis.x,axis.y)*(position.xy*size);
       gl_Position=projectionMatrix*center;
     }`, `
     uniform sampler2D grain;
     varying vec2 coord;
+    varying float seed, veil;
     void main() {
-      float n=texture2D(grain,coord*.79+age*.18).b-.5;
-      float haze=(1.-smoothstep(.02,.53,length(coord)+.3*n))*(1.-smoothstep(.09,.9,age))*(.16+.2*n);
+      float n=texture2D(grain,coord*.79+age*.18+seed).b-.5;
+      float haze=(1.-smoothstep(.02,.52,length(coord)+.31*n))*(1.-smoothstep(.07,.82,age))*(.19+.26*n);
+      haze*=1.+veil*(.72+1.6*n);
       gl_FragColor=vec4(.44*skyLight+.7*sunLight,haze);
       #include <colorspace_fragment>
     }`);
@@ -322,7 +331,8 @@ function spray(scene, { grain, sunLight, skyLight }) {
       const layer = fine ? mist : beads;
       const i = layer.geo.instanceCount++;
       layer.origins.setXYZW(i, pos.x, pos.y, pos.z, age);
-      layer.speeds.setXYZW(i, vel.x, vel.y, vel.z, size * (fromLip ? 0.34 : 0.21));
+      const radius = fromLip ? (fine ? -size : size * 0.34) : size * 0.21;
+      layer.speeds.setXYZW(i, vel.x, vel.y, vel.z, radius);
     }
     for (const layer of [mist, beads]) layer.origins.needsUpdate = layer.speeds.needsUpdate = true;
   };

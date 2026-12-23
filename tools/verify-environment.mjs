@@ -3,7 +3,7 @@ import { Vector3 } from 'three';
 import Ammo from './physics.mjs';
 import { Environment, STEP, thermal, exchange, randomStream } from '../environment-model.js';
 import { SEA, bed, beach, sample as atBed } from '../environment-coast.js';
-import { LOBES, MAX_SPRAY, MAX_SPLASHES, Surf } from '../environment-surf.js';
+import { SHEET_COLUMNS, MAX_SPRAY, MAX_SPLASHES, Surf } from '../environment-surf.js';
 import {
   obstacle,
   pose,
@@ -352,7 +352,7 @@ coast(0, 0, 480, (sim) => {
 function launchSpeed(rough) {
   const surf = new Surf(windVector(0, 12), randomStream(42));
   surf.burst(0, SEA, 20, 0, -1, rough, 0.65, 0.3);
-  assert.equal(surf.splashes.length, rough ? 1 : 0, 'only a hard impact launches a crown');
+  assert.equal(surf.splashes.length, rough ? 1 : 0, 'only a hard impact launches a sheet');
   return Math.max(...surf.drops.map((drop) => drop.vel.y));
 }
 assert.ok(launchSpeed(1) > 2 * launchSpeed(0), 'steep rock throws a higher plume than sand');
@@ -363,24 +363,27 @@ function checkSplash() {
   const surf = new Surf(windVector(0, 12), randomStream(42));
   surf.waves.height.fill(SEA);
   surf.burst(0, SEA, 27, 0, -1, 1, 0.8, 0.3);
-  const { lobes } = surf.splashes[0];
-  assert.equal(lobes.length, LOBES);
-  assert.equal(new Set(lobes.map((l) => Math.round(l.start * 100))).size >= 3, true);
+  const { edge } = surf.splashes[0];
+  assert.equal(edge.length, SHEET_COLUMNS);
+  assert.ok(edge[0].start > edge[(SHEET_COLUMNS - 1) / 2].start, 'impact spreads towards the sides');
+  assert.ok(new Set(edge.map((p) => Math.round(p.split * 100))).size > 5, 'rim tears at different times');
   const still = new Vector3();
   for (let frame = 0; frame < 100; frame++) {
     const count = surf.drops.length;
-    surf.advanceCrowns(still, STEP);
+    surf.advanceSheets(still, STEP);
     for (const drop of surf.drops.slice(count)) {
-      assert.ok(drop.fromLip && lobes.some((l) => l.tip.equals(drop.pos)), 'bead detaches at the curled lip');
+      assert.ok(drop.fromLip && edge.some((p) => p.tip.equals(drop.pos)), 'bead detaches at the curled lip');
       assert.ok(drop.vel.length() < 12 && drop.vel.length() > 0);
     }
-    if (frame === 9) {
-      assert.ok(lobes.some((l) => l.tip.x < -0.2) && lobes.some((l) => l.tip.x > 0.2));
-      assert.ok(lobes.some((l) => l.tip.z > 27.5 && l.tip.y > SEA));
+    if (frame === 23) {
+      assert.ok(edge.some((p) => p.tip.z > p.root.z + 0.2 && p.tip.y > SEA), 'lip rolls out over its base');
+      for (let i = 1; i < edge.length; i++)
+        assert.ok(edge[i].tip.distanceTo(edge[i - 1].tip) < 0.32, 'neighbouring sections stay connected');
     }
   }
-  assert.ok(lobes.every((l) => l.t === 1 && l.tip.y <= SEA + 0.001), 'all lips return to the sea');
-  assert.ok(surf.lipDrops >= LOBES && !surf.splashes.length);
+  assert.ok(edge.every((p) => p.t === 1 && p.tip.y <= SEA + 0.001), 'the sheet returns to the sea');
+  assert.ok(surf.lipDrops && !surf.splashes.length);
+  for (const fine of [true, false]) assert.ok(surf.drops.some((d) => d.fromLip && d.fine === fine));
   const foam = atBed(surf.foam, 0, 27.2);
   assert.ok(foam > 0.5, 'falling water deposits foam');
   surf.waves.previous.set(surf.waves.height);
@@ -389,6 +392,14 @@ function checkSplash() {
   assert.ok(fading > 0.45 && fading < foam, 'detached foam persists and fades');
 }
 checkSplash();
+// Two adjacent contacts on the same exposed rock from the Breakers camera.
+const rockSurf = new Surf(windVector(0, 12), randomStream(42));
+rockSurf.burst(-9.04, SEA, 21.84, 0.41, -0.91, 1, 0.7, 0.3);
+rockSurf.burst(-8.6, SEA, 21.8, -0.83, -0.55, 1, 0.7, 0.3);
+assert.equal(rockSurf.splashes.length, 1, 'nearby contacts share one wrapping sheet');
+const waterline = rockSurf.splashes[0].edge;
+assert.ok(waterline.some((p) => p.dx > 0.75) && waterline.some((p) => p.dx < -0.75),
+  'the waterline turns around both sides of the rock');
 function movingBreakwater() {
   const panel = Object.assign(obstacle(v(0, SEA, 27), v(2, 1.6, 0.4)), { id: 'Panel', water: 0 });
   const sea = new Surf(windVector(0, 12), randomStream(123));

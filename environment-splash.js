@@ -1,142 +1,141 @@
 import * as T from 'three';
-import { LOBES, MAX_SPLASHES } from './environment-surf.js';
+import { SHEET_COLUMNS, MAX_SPLASHES } from './environment-surf.js';
 
-// Sweep a rounded cross section along each rising jet. Neighbouring bases
-// overlap into a continuous mass, then thin and separate at the curled lip.
-// Both the axis and the cross section are in world space, even when paused.
+// A shared grid runs along the entire rock contour. The cross section goes
+// up the back, rolls over the lip and returns down the front, enclosing water
+// between the two skins. Adjacent columns share every vertex along the seam.
 export function createSplashes(group, uniforms) {
   const geo = new T.InstancedBufferGeometry();
-  const sides = 14, rows = 20;
-  const rings = [], indices = [];
-  for (let j = 0; j <= rows; j++) {
-    for (let i = 0; i < sides; i++) {
-      const a = i * 2 * Math.PI / sides;
-      rings.push(Math.cos(a), Math.sin(a), j / rows);
-      if (!j) continue;
-      const p = j * sides + i, q = j * sides + (i + 1) % sides;
-      indices.push(p - sides, p, q, p - sides, q, q - sides);
+  const rows = 22;
+  const vertices = [], indices = [];
+  for (let j = 0; j <= rows * 2; j++) {
+    const angle = j * Math.PI / rows;
+    for (let i = 0; i < SHEET_COLUMNS; i++) {
+      vertices.push(i, (1 - Math.cos(angle)) / 2, Math.sin(angle));
+      if (!j || !i) continue;
+      const b = j * SHEET_COLUMNS + i, a = b - SHEET_COLUMNS;
+      indices.push(a - 1, a, b, a - 1, b, b - 1);
     }
   }
   geo.setIndex(indices);
-  geo.setAttribute('position', new T.Float32BufferAttribute(rings, 3));
-  function buffer(name, size = 4) {
-    const attr = new T.InstancedBufferAttribute(new Float32Array(size * MAX_SPLASHES * LOBES), size);
-    geo.setAttribute(name, attr.setUsage(T.DynamicDrawUsage));
-    return attr;
-  }
-  const roots = buffer('root'), tips = buffer('tip'), axes = buffer('axis'), heights = buffer('lift', 1);
-  const mat = new T.ShaderMaterial({
-    uniforms,
+  geo.setAttribute('position', new T.Float32BufferAttribute(vertices, 3));
+
+  // Three texels per waterline sample. Rendering uses the same edge that
+  // releases physical droplets, including during pause and frame stepping.
+  const data = new Float32Array(SHEET_COLUMNS * 12 * MAX_SPLASHES);
+  const curves = new T.DataTexture(data, SHEET_COLUMNS * 3, MAX_SPLASHES, T.RGBAFormat, T.FloatType);
+  const material = new T.ShaderMaterial({
+    uniforms: { ...uniforms, curves: { value: curves } },
     transparent: true,
     side: T.DoubleSide,
     forceSinglePass: true,
     vertexShader: `
-      attribute vec4 root, tip, axis;
-      attribute float lift;
+      uniform highp sampler2D curves;
       varying vec3 worldPos, facing;
-      varying vec3 layer;
-      varying vec2 uvFan;
+      varying vec4 layer;
+      varying vec2 uvSheet;
 
       void main() {
-        float t=root.w, w=tip.w, phase=axis.z, split=axis.w;
-        float u=position.z;
-        float release=smoothstep(split,split+.28,t);
-        float rise=smoothstep(.0,.32,t);
-        float land=smoothstep(.58,1.,t);
-        vec3 outward=vec3(axis.x,0.,axis.y);
-        vec3 along=vec3(-axis.y,0.,axis.x);
-        vec3 up=vec3(.0,1.,.0);
-        // The middle of the jet keeps rising after its lip turns over.
-        // Pull the broken neck back as the free beads continue in flight.
-        vec3 base=root.xyz;
-        vec3 delta=tip.xyz-base;
-        float bow=lift*rise*(1.-land);
-        vec3 a=base+delta*.16+up*(delta.y*.37+bow*.09)-outward*bow*.14;
-        vec3 b=base+delta*.56+up*(delta.y*.43+bow*(.05+.81*smoothstep(.17,.55,t)));
-        b+=along*w*(.73*sin(phase+3.*t))*rise-outward*bow*.12;
-        vec3 end=tip.xyz;
-        float v=u*(1.-release*.5);
-        float f=1.-v;
-        vec3 spine=f*f*f*base+3.*f*v*(f*a+v*b)+v*v*v*end;
-        vec3 tangent=normalize(f*f*(a-base)+2.*v*f*(b-a)+v*v*(end-b)+up*.0001);
-        vec3 across=normalize(cross(tangent,along));
-        vec3 side=cross(across,tangent);
-        // Flatten at the seam, roll a thicker bead along the free edge.
-        float ridge=sin(phase+u*11.-t*6.);
-        float lip=smoothstep(.77,.94,u);
-        float pinch=1.-smoothstep(.72,.93,u)*smoothstep(split-.12,split+.035,t);
-        float taper=(1.-.86*u+.11*ridge+lip*.09)*sqrt(1.-smoothstep(.91,1.,u));
-        taper*=sqrt(smoothstep(.0,.11,u));
-        taper*=.68+.32*pinch;
-        float radius=w*taper*smoothstep(.0,.09,t)*(1.-smoothstep(.56,1.,t)*.49);
-        float thickness=.37+.23*lip+.12*cos(u*10.+phase-t*5.);
-        float x=position.x, y=position.y;
-        vec3 offset=side*x+across*(y*thickness+.36*x*x+.14*ridge);
-        offset+=tangent*(.38*x*ridge+.14*sin(phase+5.*x))*rise*smoothstep(.08,.38,u);
-        offset*=1.+.18*sin(5.*x+phase+u*8.-5.*t);
-        worldPos=spine+offset*radius;
-        facing=normalize(side*(x-.42*x*y/thickness)+across*y/thickness+
-                         tangent*(.22+lip*.75+smoothstep(.91,1.,u)*3.));
-        layer=vec3(u,t,release);
-        uvFan=vec2(x*.26+phase,u*.33-t*.45);
+        ivec2 at=ivec2(int(position.x)*3,gl_InstanceID);
+        vec4 root=texelFetch(curves,at,0);
+        vec4 tip=texelFetch(curves,at+ivec2(1,0),0);
+        vec4 shape=texelFetch(curves,at+ivec2(2,0),0);
+        float t=root.w, h=tip.w, split=shape.z, seed=shape.w;
+        float u=position.x/float(textureSize(curves,0).x/3-1);
+        float v=position.y, f=1.-v;
+        float turn=smoothstep(.13,.63,t);
+        float arch=4.*t*(1.-t)*h;
+        vec3 outDir=vec3(shape.x,0.,shape.y);
+        vec3 up=vec3(0.,1.,0.);
+        vec3 delta=tip.xyz-root.xyz;
+        vec3 lateral=vec3(delta.x,0.,delta.z);
+
+        // A near-vertical run-up feeds a rolling overhang. Its leading edge
+        // bends back under the crest, then both faces pour down together.
+        vec3 a=root.xyz+up*arch*.96+lateral*.04-outDir*arch*.12;
+        vec3 b=root.xyz+lateral*(.79+.56*turn)+up*arch*(1.17+.28*turn);
+        b+=outDir*arch*(.53*turn-.105);
+        vec3 spine=f*f*f*root.xyz+3.*f*v*(f*a+v*b)+v*v*v*tip.xyz;
+        vec3 tangent=normalize(f*f*(a-root.xyz)+2.*v*f*(b-a)+v*v*(tip.xyz-b)+up*.0001);
+        vec3 axis=vec3(-shape.y,0.,shape.x);
+        vec3 n=normalize(cross(tangent,axis));
+        float folds=sin(u*32.+seed*21.+t*4.+v*2.)+.56*sin(u*68.-t*8.+v*5.);
+        float lip=smoothstep(.68,.95,v);
+        float thickness=(.054+.024*folds+.037*lip)*min(1.,arch*2.7);
+        float depth=position.z*thickness;
+        worldPos=spine+n*(depth+arch*folds*.035*sin(v*3.14159));
+        facing=n*position.z+tangent*(v*v*v*.49);
+        layer=vec4(v,t,split,h);
+        uvSheet=vec2(u*1.15+seed*3.,v*.49-t*.38);
         gl_Position=projectionMatrix*viewMatrix*vec4(worldPos,1.);
       }`,
     fragmentShader: `
       uniform vec3 sunDir, sunLight, skyLight;
-      uniform sampler2D foamMap,ripples;
+      uniform sampler2D foamMap,ripples,grain;
       varying vec3 worldPos, facing;
-      varying vec3 layer;
-      varying vec2 uvFan;
+      varying vec4 layer;
+      varying vec2 uvSheet;
 
       void main() {
-        float u=layer.x, t=layer.y, release=layer.z;
-        vec3 web=texture2D(foamMap,uvFan).rgb;
-        vec3 ripple=texture2D(ripples,uvFan*.87).rgb-.5;
-        float tear=smoothstep(.01,.94,release)*smoothstep(.08,.81,u);
-        tear+=.26*smoothstep(.38,.72,u)*smoothstep(.15,.43,t);
-        if(tear>.21+.45*web.r+.16*web.g+.14*ripple.b) discard;
-        vec3 N=normalize(facing+.26*ripple);
+        float v=layer.x, t=layer.y, split=layer.z, h=layer.w;
+        vec3 ripple=texture2D(ripples,uvSheet*.82).rgb-.5;
+        vec2 p=uvSheet+.055*ripple.rg;
+        vec3 pools=texture2D(foamMap,p*.85).rgb;
+        vec3 fine=texture2D(foamMap,p*1.8).rgb;
+        float grainy=texture2D(grain,p*1.45).b;
+        vec3 geom=normalize(cross(dFdx(worldPos),dFdy(worldPos)));
         vec3 eye=normalize(cameraPosition-worldPos);
-        vec3 ray=reflect(-eye,N);
-        float rim=pow(1.-min(1.,abs(dot(N,eye))),2.2);
-        float sun=max(0.,dot(ray,sunDir));
+        vec3 N=normalize(facing);
+        if(dot(N,eye)<.0) N=-N;
+        N=normalize(mix(N,geom,.45)+ripple*.34);
+
+        // Small perforations first open near the rolling edge. Grow them
+        // through a warped cellular web while the thick foot stays intact.
+        float splitTime=smoothstep(split-.19,split+.46,t);
+        float stress=splitTime*(.44+1.03*pow(v,1.36))+.27*v*v;
+        float film=.23+.37*grainy+.28*pools.r+.17*fine.g+.4*ripple.b-stress;
+        float alpha=smoothstep(.0,.08,t)*(1.-smoothstep(.72,.97,t))*smoothstep(.015,.13,h);
+        alpha*=smoothstep(-.032,.012,film);
+        if(alpha<.025) discard;
+
+        float rim=pow(1.-clamp(dot(N,eye),0.,1.),2.);
+        float glint=pow(max(0.,dot(reflect(-eye,N),sunDir)),52.);
         float light=dot(N,sunDir)*.5+.5;
-        float glow=clamp(.24+.27*N.y+.38*light+.28*u+.25*ripple.b,.0,1.);
-        vec3 tint=mix(vec3(.004,.133,.255),vec3(.008,.66,.68),glow);
-        tint=mix(tint,vec3(.28,.92,.99),smoothstep(.64,.73,glow)*.72+.23*rim);
+        float glow=clamp(.19+.28*N.y+.41*light+.32*v+.29*ripple.b,.0,1.);
+        vec3 tint=mix(vec3(.004,.116,.24),vec3(.008,.66,.68),glow);
+        tint=mix(tint,vec3(.27,.9,.99),smoothstep(.65,.76,glow)*.72+.24*rim);
         tint*=skyLight*.59+sunLight*(.28+.32*light);
-        float cap=smoothstep(.62,.95,u)+.72*rim+.34*web.r+.13*web.g+.21*ripple.b;
-        cap+=.23*smoothstep(.06,.32,ripple.r)+.19*pow(abs(N.y),5.);
-        cap+=.42*(1.-smoothstep(.04,.39,u))+.28*release;
-        float white=max(smoothstep(.58,.68,cap),web.b*.72);
+        float cap=.52*smoothstep(.73,.98,v)+.48*rim+.43*pools.r+.19*fine.g+.59*ripple.b;
+        cap+=.46*(1.-smoothstep(.05,.35,v))+.19*splitTime;
+        float white=max(smoothstep(.65,.75,cap),1.-smoothstep(.005,.072,film));
+        white=max(white,pools.r*fine.g*smoothstep(.15,.55,v)*.82);
+        white=max(white,fine.b*.82);
         vec3 froth=vec3(.86,.985,1.)*(skyLight*.47+sunLight*(.23+.32*light));
-        vec3 col=mix(tint,froth,white)+sunLight*(pow(sun,48.)*.66+.1*rim);
-        float alpha=(.76+.22*white)*(1.-smoothstep(.68,.96,t));
-        if(alpha<.04) discard;
-        gl_FragColor=vec4(col,alpha);
+        froth*=.79+.21*pools.r+.17*fine.g;
+        vec3 col=mix(tint,froth,white)+sunLight*(glint*.63+.1*rim);
+        gl_FragColor=vec4(col,alpha*(.71+.27*white));
         #include <colorspace_fragment>
       }`,
   });
-  const mesh = new T.Mesh(geo, mat);
+  const mesh = new T.Mesh(geo, material);
   mesh.frustumCulled = false;
-  mesh.renderOrder = 0;
   group.add(mesh);
   return (list) => {
-    let n = 0;
+    let i = 0;
     for (const s of list) {
-      for (const l of s.lobes) {
-        if (l.t <= 0 || l.t >= 1) continue;
-        roots.setXYZW(n, l.root.x, l.root.y, l.root.z, l.t);
-        tips.setXYZW(n, l.tip.x, l.tip.y, l.tip.z, l.width);
-        axes.setXYZW(n, l.dx, l.dz, l.phase, l.split);
-        heights.setX(n++, l.h);
+      for (const p of s.edge) {
+        p.root.toArray(data, i);
+        data[i + 3] = p.t;
+        p.tip.toArray(data, i + 4);
+        data[i + 7] = p.h;
+        data[i + 8] = p.dx;
+        data[i + 9] = p.dz;
+        data[i + 10] = p.split;
+        data[i + 11] = s.seed;
+        i += 12;
       }
     }
-    geo.instanceCount = n;
-    for (const attr of [roots, tips, axes, heights]) {
-      attr.clearUpdateRanges();
-      if (n) attr.addUpdateRange(0, n * attr.itemSize);
-      attr.needsUpdate = true;
-    }
+    geo.instanceCount = list.length;
+    curves.needsUpdate = true;
   };
 }
