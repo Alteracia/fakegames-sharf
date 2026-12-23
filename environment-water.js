@@ -245,77 +245,86 @@ function breakers(scene, uniforms) {
   };
 }
 
-// A dense white sheet separates into tapered droplets and a soft veil.
-// Each billboard follows the same flight that transfers water on contact.
+// Mist spreads into soft wisps. Larger drops are closed, velocity-aligned
+// volumes with a lit rim, including the beads shed by each rolling lip.
 function spray(scene, { grain, sunLight, skyLight }) {
-  const geo = new T.InstancedBufferGeometry();
-  const quad = new T.PlaneGeometry(1, 1);
-  geo.index = quad.index;
-  geo.setAttribute('position', quad.attributes.position);
-  geo.setAttribute('uv', quad.attributes.uv);
-  const buffer = (name) => {
-    const data = new T.InstancedBufferAttribute(new Float32Array(MAX_SPRAY * 4), 4);
-    data.setUsage(T.DynamicDrawUsage);
-    geo.setAttribute(name, data);
-    return data;
-  };
-  const origins = buffer('origin'),
-    speeds = buffer('speed');
-  const mat = new T.ShaderMaterial({
-    transparent: true,
-    depthWrite: false,
-    uniforms: { grain, sunLight, skyLight },
-    vertexShader: `
-      attribute vec4 origin,speed;
-      varying vec2 coord;
-      varying vec3 info;
-      void main(){
-        vec4 center=modelViewMatrix*vec4(origin.xyz,1.);
-        vec2 vel=(modelViewMatrix*vec4(speed.xyz,0.)).xy;
-        vec2 axis=normalize(vel+vec2(.0001,.0002));
-        float age=origin.w, mist=step(speed.w,0.), radius=abs(speed.w);
-        float sheet=1.-smoothstep(.04,.36,age);
-        float width=radius*(.47+.31*sheet);
-        float len=width*(1.02+min(2.6,.37*length(vel)));
-        vec2 size=mix(vec2(width,len),vec2(.22+age*.75,.34+age*.75),mist);
-        center.xy+=mat2(axis.y,-axis.x,axis.x,axis.y)*(position.xy*size);
-        coord=uv-.5;
-        info=vec3(age,mist,radius);
-        gl_Position=projectionMatrix*center;
-      }`,
-    fragmentShader: `
-      uniform sampler2D grain;
-      uniform vec3 sunLight,skyLight;
-      varying vec2 coord;
-      varying vec3 info;
-      void main(){
-        float age=info.x, mist=info.y;
-        float n=texture2D(grain,coord*.79+info.z*10.+age*.18).b-.5;
-        vec2 tip=coord;
-        float bias=sin(info.z*712.);
-        tip.x=tip.x*(1.-tip.y*(.69+.38*bias))+bias*.91*tip.y*tip.y;
-        float edge=length(tip)+.044*n;
-        float drop=(1.-smoothstep(.36,.425,edge))*(1.-smoothstep(.42,1.18,age));
-        float haze=(1.-smoothstep(.02,.53,edge+.3*n))*(1.-smoothstep(.09,.9,age))*(.16+.2*n);
-        float alpha=mix(drop,haze,mist);
-        float rim=smoothstep(.21,.29,edge)+smoothstep(-.12,.01,tip.y+bias*(.19+.41*tip.x));
-        vec3 ink=mix(vec3(.11,.7,.87),vec3(.87,.99,1.),clamp(rim+mist,.0,1.));
-        gl_FragColor=vec4(ink*(.44*skyLight+.7*sunLight),alpha);
-        #include <colorspace_fragment>
-      }`,
-  });
-  const mesh = new T.Mesh(geo, mat);
-  mesh.frustumCulled = false;
-  mesh.renderOrder = 0;
-  scene.add(mesh);
-  return (drops) => {
-    geo.instanceCount = drops.length;
-    for (let i = 0; i < drops.length; i++) {
-      const { pos, vel, size, age, fine } = drops[i];
-      origins.setXYZW(i, pos.x, pos.y, pos.z, age);
-      speeds.setXYZW(i, vel.x, vel.y, vel.z, fine ? -size : size);
+  function batch(base, vertexShader, fragmentShader) {
+    const geo = new T.InstancedBufferGeometry();
+    geo.index = base.index;
+    for (const [name, attr] of Object.entries(base.attributes)) geo.setAttribute(name, attr);
+    function buffer(name) {
+      const attr = new T.InstancedBufferAttribute(new Float32Array(4 * MAX_SPRAY), 4);
+      geo.setAttribute(name, attr.setUsage(T.DynamicDrawUsage));
+      return attr;
     }
-    origins.needsUpdate = speeds.needsUpdate = true;
+    const origins = buffer('origin'), speeds = buffer('speed');
+    const mat = new T.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: { grain, sunLight, skyLight },
+      vertexShader: `
+        attribute vec4 origin,speed;
+        varying float age;
+        ` + vertexShader,
+      fragmentShader: `
+        uniform vec3 sunLight,skyLight;
+        varying float age;
+        ` + fragmentShader,
+    });
+    const mesh = new T.Mesh(geo, mat);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 1;
+    scene.add(mesh);
+    return { geo, origins, speeds };
+  }
+  const mist = batch(new T.PlaneGeometry(1, 1), `
+    varying vec2 coord;
+    void main() {
+      age=origin.w;
+      coord=uv-.5;
+      vec4 center=modelViewMatrix*vec4(origin.xyz,1.);
+      center.xy+=position.xy*(vec2(.22,.34)+age*.75);
+      gl_Position=projectionMatrix*center;
+    }`, `
+    uniform sampler2D grain;
+    varying vec2 coord;
+    void main() {
+      float n=texture2D(grain,coord*.79+age*.18).b-.5;
+      float haze=(1.-smoothstep(.02,.53,length(coord)+.3*n))*(1.-smoothstep(.09,.9,age))*(.16+.2*n);
+      gl_FragColor=vec4(.44*skyLight+.7*sunLight,haze);
+      #include <colorspace_fragment>
+    }`);
+  const beads = batch(new T.IcosahedronGeometry(1, 1), `
+    varying vec3 facing, eye;
+    void main() {
+      age=origin.w;
+      vec3 axis=normalize(speed.xyz+vec3(.0001,.0002,0.));
+      vec3 side=normalize(cross(axis,abs(axis.y)>.96?vec3(1.,0.,0.):vec3(0.,1.,0.)));
+      float stretch=1.+min(2.4,.32*length(speed.xyz));
+      vec3 across=side*position.x+cross(side,axis)*position.z;
+      vec3 p=origin.xyz+speed.w*(axis*position.y*stretch+across*(1.+.32*position.y));
+      eye=cameraPosition-p;
+      facing=normalize(axis*(position.y-.22)/stretch+across);
+      gl_Position=projectionMatrix*viewMatrix*vec4(p,1.);
+    }`, `
+    varying vec3 facing, eye;
+    void main() {
+      vec3 n=normalize(facing);
+      float rim=1.-abs(dot(n,normalize(eye)));
+      float ink=smoothstep(.07,.24,rim+.48*n.y);
+      vec3 color=mix(vec3(.075,.52,.71)*(.92+.4*n.y),vec3(.91,.99,1.),ink);
+      gl_FragColor=vec4(color*(.44*skyLight+.7*sunLight),1.-smoothstep(.58,1.48,age));
+      #include <colorspace_fragment>
+    }`);
+  return (drops) => {
+    mist.geo.instanceCount = beads.geo.instanceCount = 0;
+    for (const { pos, vel, size, age, fine, fromLip } of drops) {
+      const layer = fine ? mist : beads;
+      const i = layer.geo.instanceCount++;
+      layer.origins.setXYZW(i, pos.x, pos.y, pos.z, age);
+      layer.speeds.setXYZW(i, vel.x, vel.y, vel.z, size * (fromLip ? 0.34 : 0.21));
+    }
+    for (const layer of [mist, beads]) layer.origins.needsUpdate = layer.speeds.needsUpdate = true;
   };
 }
 

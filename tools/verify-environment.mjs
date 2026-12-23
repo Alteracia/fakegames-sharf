@@ -3,7 +3,7 @@ import { Vector3 } from 'three';
 import Ammo from './physics.mjs';
 import { Environment, STEP, thermal, exchange, randomStream } from '../environment-model.js';
 import { SEA, bed, beach, sample as atBed } from '../environment-coast.js';
-import { MAX_SPRAY, MAX_SPLASHES, Surf } from '../environment-surf.js';
+import { LOBES, MAX_SPRAY, MAX_SPLASHES, Surf } from '../environment-surf.js';
 import {
   obstacle,
   pose,
@@ -179,6 +179,7 @@ function exercise(hz) {
             sim.particles.length,
             sim.surf.waves.at(-6, 20.7),
             sim.surf.drops.length,
+            sim.surf.drops.filter((d) => d.fromLip).map((d) => d.pos.toArray()),
             sim.surf.splashes.map((s) => [s.x, s.z, s.age, s.seed, s.drift.x, s.drift.z]),
             sim.brazier.wetness,
             ...sim.posts.map((p) => p.wetness),
@@ -234,6 +235,7 @@ function coast(speed, bearing, steps, check) {
     for (let i = 0; i < steps; i++) {
       sim.step();
       assert.ok(sim.surf.drops.length <= MAX_SPRAY);
+      assert.equal(sim.surf.lipDrops, sim.surf.drops.filter((d) => d.fromLip).length);
       assert.ok(sim.surf.splashes.length <= MAX_SPLASHES);
       for (const s of sim.surf.splashes) {
         assert.ok(s.age < s.duration && s.seed >= 0 && s.seed < 1);
@@ -278,7 +280,7 @@ coast(12, 0, 180, (sim) => {
   const { waves, foam, wet } = sim.surf;
   if (sim.tick === 48) {
     assert.ok(sim.surf.splashes.some((s) => s.age > 0.1 && s.drift.z < 0),
-      'spray sheet develops and leans downwind');
+      'splash develops and leans downwind');
     let curling = false, plunging = false;
     waves.crests((a, b) => {
       for (const [x, z, y, roll, fall] of [a, b]) {
@@ -337,7 +339,7 @@ coast(0, 0, 480, (sim) => {
   }
   if (sim.tick === 480) {
     assert.ok(sim.surf.waves.strength < 0.005 && sim.surf.drops.length === 0, 'surf settles after calm');
-    assert.equal(sim.surf.splashes.length, 0, 'no impact sheets left after calm');
+    assert.equal(sim.surf.splashes.length, 0, 'no splash volumes left after calm');
     sim.surf.waves.crests(() => assert.fail('calm water should have no rolling lips'));
     assert.ok(sim.surf.foam.every((f) => f < 0.25), 'residual foam dissipates');
     assert.ok(
@@ -350,10 +352,43 @@ coast(0, 0, 480, (sim) => {
 function launchSpeed(rough) {
   const surf = new Surf(windVector(0, 12), randomStream(42));
   surf.burst(0, SEA, 20, 0, -1, rough, 0.65, 0.3);
-  assert.equal(surf.splashes.length, rough ? 1 : 0, 'only a hard impact launches a sheet');
+  assert.equal(surf.splashes.length, rough ? 1 : 0, 'only a hard impact launches a crown');
   return Math.max(...surf.drops.map((drop) => drop.vel.y));
 }
 assert.ok(launchSpeed(1) > 2 * launchSpeed(0), 'steep rock throws a higher plume than sand');
+
+// Isolate a single impact over level water. No incoming wash or nearby
+// rocks can contribute foam, so the residue must come from returning spray.
+function checkSplash() {
+  const surf = new Surf(windVector(0, 12), randomStream(42));
+  surf.waves.height.fill(SEA);
+  surf.burst(0, SEA, 27, 0, -1, 1, 0.8, 0.3);
+  const { lobes } = surf.splashes[0];
+  assert.equal(lobes.length, LOBES);
+  assert.equal(new Set(lobes.map((l) => Math.round(l.start * 100))).size >= 3, true);
+  const still = new Vector3();
+  for (let frame = 0; frame < 100; frame++) {
+    const count = surf.drops.length;
+    surf.advanceCrowns(still, STEP);
+    for (const drop of surf.drops.slice(count)) {
+      assert.ok(drop.fromLip && lobes.some((l) => l.tip.equals(drop.pos)), 'bead detaches at the curled lip');
+      assert.ok(drop.vel.length() < 12 && drop.vel.length() > 0);
+    }
+    if (frame === 9) {
+      assert.ok(lobes.some((l) => l.tip.x < -0.2) && lobes.some((l) => l.tip.x > 0.2));
+      assert.ok(lobes.some((l) => l.tip.z > 27.5 && l.tip.y > SEA));
+    }
+  }
+  assert.ok(lobes.every((l) => l.t === 1 && l.tip.y <= SEA + 0.001), 'all lips return to the sea');
+  assert.ok(surf.lipDrops >= LOBES && !surf.splashes.length);
+  const foam = atBed(surf.foam, 0, 27.2);
+  assert.ok(foam > 0.5, 'falling water deposits foam');
+  surf.waves.previous.set(surf.waves.height);
+  surf.shore({ wind: { velocity: still }, time: 2 }, STEP);
+  const fading = atBed(surf.foam, 0, 27.2);
+  assert.ok(fading > 0.45 && fading < foam, 'detached foam persists and fades');
+}
+checkSplash();
 function movingBreakwater() {
   const panel = Object.assign(obstacle(v(0, SEA, 27), v(2, 1.6, 0.4)), { id: 'Panel', water: 0 });
   const sea = new Surf(windVector(0, 12), randomStream(123));

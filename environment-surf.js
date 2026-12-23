@@ -6,8 +6,45 @@ const { sin, cos, exp, PI, hypot, min, max } = Math;
 const { clamp, smoothstep } = MathUtils;
 const DIRECTIONS = 16,
   TAU = 2 * PI;
-export const MAX_SPRAY = 1700;
+const INITIAL_SPRAY = 1700;
+export const MAX_SPRAY = INITIAL_SPRAY + 768;
 export const MAX_SPLASHES = 192;
+
+// Each band fans out from the incident face. Its outer lobes spread
+// further, rise less and return sooner. Do not consume the spray RNG here.
+const bands = [
+  // count, half angle, relative height, reach, delay
+  [3, 1.14, 1, 0.89, 0.04],
+  [5, 1.53, 0.64, 1.17, 0.015],
+  [5, 1.86, 0.34, 1.32, 0],
+];
+export const LOBES = bands.reduce((sum, band) => sum + band[0], 0);
+
+function crown(s) {
+  const scale = min(1.18, 0.19 + s.jet * 0.076);
+  const lift = min(1.86, 0.016 * s.jet * s.jet);
+  const lobes = [];
+  for (const [count, angle, height, reach, delay] of bands) {
+    for (let i = 0; i < count; i++) {
+      const u = 2 * i / (count - 1) - 1;
+      const phase = TAU * s.seed + lobes.length * 2.4;
+      const yaw = angle * u + 0.21 * sin(phase) + 0.16 * sin(s.seed * TAU);
+      const h = lift * height * (1 - 0.27 * u * u) * (0.86 + 0.3 * sin(phase * 2.3));
+      const life = Math.sqrt(8 * h / 9.81) + 0.085;
+      const start = delay + 0.016 * (1 + sin(phase * 3));
+      lobes.push({
+        dx: -s.nx * cos(yaw) + s.nz * sin(yaw),
+        dz: -s.nz * cos(yaw) - s.nx * sin(yaw),
+        reach: scale * reach * (1 + 0.18 * cos(phase * 3.2)),
+        width: scale * (0.21 + 0.106 * reach) * (1 + 0.22 * sin(phase)),
+        phase, h, start, life, split: 0.45 + 0.085 * sin(phase * 1.6),
+        root: new Vector3(), tip: new Vector3(), velocity: new Vector3(), t: 0,
+      });
+      s.duration = max(s.duration, start + life);
+    }
+  }
+  return lobes;
+}
 
 const shelf = [];
 for (let i = N; i < bed.length - N; i++) {
@@ -238,15 +275,20 @@ for (let i = N; i < bed.length - N; i++) {
   });
 }
 
+const shoreline = new Uint8Array(N * N);
+for (const site of sites) shoreline[site.i] = 1;
+
 export class Surf {
   constructor(wind, random) {
     this.waves = new Waves(wind);
     this.random = random;
     this.drops = [];
+    this.lipDrops = 0;
     this.impacts = [];
     this.splashes = [];
     this.foam = new Float32Array(N * N);
     this.backwash = new Float32Array(N * N);
+    this.offshoreFoam = new Set();
     this.wet = new Float32Array(N * N).fill(SEA - 0.5);
     this.ready = new Float32Array(N * N);
     this.flow = new Vector3();
@@ -299,6 +341,11 @@ export class Surf {
     this.backwash = old;
     this.foam.fill(0);
     const cling = exp(-dt / 1.9), afloat = exp(-dt / 2.35);
+    // Droplets can land beyond the sloping cells handled by the surf solver.
+    for (const i of this.offshoreFoam) {
+      if (old[i] < 0.015) this.offshoreFoam.delete(i);
+      else this.foam[i] = old[i] * afloat;
+    }
     for (const site of sites) {
       const { i, x, z, nx, nz, slope } = site;
       const h = height[i],
@@ -368,16 +415,18 @@ export class Surf {
     const jet =
       (1.15 + rough * 2.35 + power + vigor * (1.9 + 2.35 * rough) + 4.7 * fan) *
       min(1, this.waves.strength * 6);
-    // Keep the illustrated sheet across fixed steps, even if a rendered
-    // frame skips the original impact. The droplets still carry the water.
+    // Track the lip in simulation time so droplets separate from the same
+    // place and at the same instant at every display rate.
     if (rough > 0.26 && jet > 2.5 && this.splashes.length < MAX_SPLASHES) {
       const seed = sin(x * 58.73 + z * 37.17 + y * 23.5) * 317.89;
-      this.splashes.push({
+      const splash = {
         x, y, z, nx, nz, jet, age: 0, seed: seed - Math.floor(seed),
-        duration: 0.43 + min(0.39, jet * 0.037), drift: new Vector3(),
-      });
+        duration: 0, drift: new Vector3(), owner,
+      };
+      splash.lobes = crown(splash);
+      this.splashes.push(splash);
     }
-    for (let j = 0; j < count && this.drops.length < MAX_SPRAY; j++) {
+    for (let j = 0; j < count && this.drops.length - this.lipDrops < INITIAL_SPRAY; j++) {
       // The centre of the fan shoots up the face. The edges peel out
       // sideways and the light veil separates from the heavier arcs.
       const spread = rng(-1, 1);
@@ -391,17 +440,66 @@ export class Surf {
       this.drops.push({ pos, prev: pos.clone(), vel, age: 0, fine, size, owner });
     }
   }
+  // Stamp the aerated return into the same field that the backwash transports.
+  aerate(x, z, radius, strength) {
+    const u = (x + HALF) / CELL, v = (z + HALF) / CELL, r = radius / CELL;
+    for (let j = max(0, Math.ceil(v - r)); j <= min(N - 1, v + r); j++)
+      for (let i = max(0, Math.ceil(u - r)); i <= min(N - 1, u + r); i++) {
+        const k = j * N + i;
+        if (bed[k] > this.waves.height[k] + 0.025) continue;
+        const d = ((i - u) ** 2 + (j - v) ** 2) / (r * r);
+        if (d >= 1) continue;
+        this.foam[k] = max(this.foam[k], strength * (1 - d * d));
+        if (!shoreline[k]) this.offshoreFoam.add(k);
+      }
+  }
+  advanceCrowns(wind, dt) {
+    for (let i = this.splashes.length - 1; i >= 0; i--) {
+      const s = this.splashes[i];
+      s.age += dt;
+      s.drift.addScaledVector(wind, dt * min(0.072, s.age * 0.21));
+      for (const l of s.lobes) {
+        const before = l.t;
+        if (before >= 1 || s.age <= l.start) continue;
+        const t = l.t = min(1, (s.age - l.start) / l.life);
+        const { dx, dz, root, tip, velocity } = l;
+        const base = 0.08 + l.reach * (0.09 + 0.29 * t);
+        root.set(s.x + dx * base, 0, s.z + dz * base);
+        root.y = this.waves.at(root.x, root.z) - 0.085;
+        const reach = 0.08 + l.reach * (0.11 + 1.43 * t - 0.4 * t * t);
+        const sweep = l.width * sin(l.phase * 4.7) * smoothstep(t, 0, 0.65);
+        const drift = min(0.54, l.h * 0.41) * smoothstep(t, 0, 0.53);
+        velocity.copy(tip);
+        tip.set(s.x + dx * reach - dz * sweep, s.y + 4 * l.h * t * (1 - t), s.z + dz * reach + dx * sweep);
+        tip.addScaledVector(s.drift, drift);
+        const level = this.waves.at(tip.x, tip.z);
+        tip.y += (level - s.y - 0.14) * smoothstep(t, 0.54, 1);
+        if (before) velocity.subVectors(tip, velocity).divideScalar(dt);
+        if (before < l.split && t >= l.split && tip.y > max(level, sample(bed, tip.x, tip.z))) {
+          // A heavy bead takes the velocity of the lip and a smaller one
+          // peels away faster. Both enter the normal wind/contact solver.
+          for (let j = 0; j < 2 && this.lipDrops < MAX_SPRAY - INITIAL_SPRAY; j++) {
+            const vel = velocity.clone();
+            vel.x += dx * (0.22 + 0.7 * j);
+            vel.z += dz * (0.22 + 0.7 * j);
+            vel.y += 0.22 + 0.85 * j;
+            const size = l.width * (j ? 0.19 : 0.35);
+            this.drops.push({ pos: tip.clone(), prev: tip.clone(), vel, age: 0, size,
+              owner: s.owner, fine: false, fromLip: true });
+            this.lipDrops++;
+          }
+        }
+        if (t > 0.5 && tip.y <= level) {
+          this.aerate(tip.x, tip.z, 0.19 + l.width * 0.72, 0.92);
+          this.aerate(root.x, root.z, 0.12 + l.width, 0.86);
+          l.t = 1;
+        }
+      }
+      if (s.age >= s.duration) this.splashes.splice(i, 1);
+    }
+  }
   advance(sim, dt) {
     this.waves.advance(sim.wind.velocity, sim.time, dt);
-    for (let i = this.splashes.length - 1; i >= 0; i--) {
-      const splash = this.splashes[i];
-      splash.age += dt;
-      if (splash.age >= splash.duration) {
-        this.splashes.splice(i, 1);
-        continue;
-      }
-      splash.drift.addScaledVector(sim.wind.velocity, dt * min(0.11, splash.age * 0.38));
-    }
     const dir = this.waves.direction;
     if (dir.lengthSq() > 0.04) {
       for (const box of sim.solids) {
@@ -435,16 +533,21 @@ export class Surf {
         const x = prev.x + (pos.x - prev.x) * t,
           z = prev.z + (pos.z - prev.z) * t,
           y = prev.y + (pos.y - prev.y) * t;
-        if (y <= max(sample(bed, x, z), waves.at(x, z))) {
+        const bottom = sample(bed, x, z), water = waves.at(x, z);
+        if (y <= max(bottom, water)) {
+          if (d.fromLip && water >= bottom && vel.y < 0)
+            this.aerate(x, z, 0.14 + d.size * 1.5, 0.76);
           landed = true;
           break;
         }
       }
       if (contact && !landed && contact.hit !== d.owner) contact.hit.water += fine ? 0.018 : 0.075;
       if (landed || contact || d.age > 1.8) {
+        if (d.fromLip) this.lipDrops--;
         drops[i] = drops[drops.length - 1];
         drops.pop();
       }
     }
+    this.advanceCrowns(sim.wind.velocity, dt);
   }
 }
