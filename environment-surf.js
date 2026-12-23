@@ -1,5 +1,5 @@
 import { MathUtils, Vector3 } from 'three';
-import { SEA, N, CELL, HALF, coord, bed, sample } from './environment-coast.js';
+import { SEA, N, CELL, HALF, coord, bed, beach, sample } from './environment-coast.js';
 import { firstContact, intersect } from './environment-wind.js';
 
 const { sin, cos, exp, PI, hypot, min, max } = Math;
@@ -7,6 +7,15 @@ const { clamp, smoothstep } = MathUtils;
 const DIRECTIONS = 16,
   TAU = 2 * PI;
 export const MAX_SPRAY = 1700;
+
+const shelf = [];
+for (let i = N; i < bed.length - N; i++) {
+  if (beach[i] < SEA - 2.25 || beach[i] > SEA + 0.6) continue;
+  const x = coord(i % N),
+    z = coord(Math.floor(i / N));
+  const r = hypot(x, z);
+  shelf.push({ i, x, z, nx: -x / r, nz: -z / r });
+}
 
 // Each direction retains its own phase when the dial turns. Interpolating two
 // neighbouring bearings lets an established train cross a newly arriving one.
@@ -42,7 +51,11 @@ function train(index) {
       const along = x * dx + z * dz,
         side = z * dx - x * dz;
       const gain = (1 - 0.92 * shadow) * (0.86 + 0.14 * cos(0.48 * side + sin(0.39 * along)));
-      const main = along * 1.17 + 0.59 * sin(side * 0.57 + index) + 0.16 * sin(side * 1.55);
+      // Shorter wavelength in the shallows slows the front and bends the
+      // wave toward shore. Use the same phase for contact and the rolling lip.
+      const onshore = smoothstep(-along, 0, 15);
+      const shoal = onshore * smoothstep(beach[k] - SEA, -2.15, 0.25);
+      const main = along * 1.17 + 0.59 * sin(side * 0.57 + index) + 0.16 * sin(side * 1.55) + 0.86 * shoal;
       const cross = along * 2.08 + side * 0.69 + 0.38 * cos(0.66 * side + along * 0.45) + 1.4;
       modes[k * 4] = gain * sin(main);
       modes[k * 4 + 1] = gain * cos(main);
@@ -60,6 +73,8 @@ export class Waves {
     this.strength = 0;
     this.height = new Float32Array(N * N);
     this.previous = new Float32Array(N * N);
+    this.phase = new Float32Array(N * N);
+    this.roll = new Float32Array(N * N);
     this.direction = new Vector3();
     this.breeze = new Vector3();
     this.drift = new Vector3();
@@ -109,6 +124,52 @@ export class Waves {
       const h = c * modes[p] + s * modes[p + 1] + c2 * modes[p + 2] + s2 * modes[p + 3];
       dst[k] = SEA + h + 0.85 * (h * h - 0.3 * this.strength * this.strength);
     }
+    for (const { i, nx, nz } of shelf) {
+      const main = c * modes[i * 4] + s * modes[i * 4 + 1];
+      this.phase[i] = c * modes[i * 4 + 1] - s * modes[i * 4];
+      if (main <= 0.038) {
+        this.roll[i] = 0;
+        continue;
+      }
+      const depth = SEA - beach[i];
+      const incident = smoothstep(nx * this.direction.x + nz * this.direction.z, 0.05, 0.65);
+      const shoal = smoothstep(1.7 + this.strength - depth, 0, 0.85) * smoothstep(depth, -0.24, 0.5);
+      const roll = incident * shoal * smoothstep(main, 0.038, 0.19);
+      this.roll[i] = roll;
+      dst[i] += roll * min(0.095, main * 0.45) * (1 - smoothstep(dst[i] - SEA, 0.52, 0.74));
+    }
+  }
+
+  // Trace the maximum of the travelling primary mode through the same
+  // triangles as the water. Sub-cell intersections let the lip move smoothly
+  // even when a crest crosses a vertex or splits in a rock's shadow.
+  crests(segment) {
+    if (this.strength < 0.038) return;
+    const { phase, roll, height } = this;
+    const a = new Float32Array(5), b = new Float32Array(5);
+    function point(out, i, j, x, z, dx, dz) {
+      const t = phase[i] / (phase[i] - phase[j]);
+      out[0] = x + t * dx;
+      out[1] = z + t * dz;
+      out[2] = height[i] + t * (height[j] - height[i]);
+      out[3] = roll[i] + t * (roll[j] - roll[i]);
+      out[4] = smoothstep(beach[i] + t * (beach[j] - beach[i]) - SEA, -1.32, -0.12);
+    }
+    function triangle(i, x, z, step) {
+      const j = i + step, k = i + step * N;
+      const u = phase[i] > 0, v = phase[j] > 0, w = phase[k] > 0;
+      if (u === v && u === w) return;
+      const d = step * CELL;
+      if (u !== v) point(a, i, j, x, z, d, 0);
+      if (u !== w) point(b, i, k, x, z, 0, d);
+      if (v !== w) point(u === v ? a : b, j, k, x + d, z, -d, d);
+      if (a[3] + b[3] > 0.002) segment(a, b);
+    }
+    for (const { i, x, z } of shelf) {
+      if (!(roll[i] || roll[i + 1] || roll[i + N] || roll[i + N + 1])) continue;
+      triangle(i, x, z, 1);
+      triangle(i + N + 1, x + CELL, z + CELL, -1);
+    }
   }
 }
 
@@ -138,7 +199,9 @@ function shelter(waves, box, dx, dz, freeboard) {
       const across = Math.abs(u * dz - v * dx);
       const fade = (1 - smoothstep(across, width * 0.65, width + 0.21)) * (1 - along / reach);
       const k = j * N + i;
-      waves.height[k] += (SEA - waves.height[k]) * 0.81 * fade * smoothstep(freeboard, 0, 0.4);
+      const shade = 0.81 * fade * smoothstep(freeboard, 0, 0.4);
+      waves.height[k] += (SEA - waves.height[k]) * shade;
+      waves.roll[k] *= 1 - shade;
     }
 }
 
@@ -154,7 +217,7 @@ const edges = [
 ];
 const sites = [];
 for (let i = N; i < bed.length - N; i++) {
-  if (bed[i] < SEA - 0.85 || bed[i] > SEA + 0.68) continue;
+  if (bed[i] < SEA - 1.14 || bed[i] > SEA + 0.78) continue;
   const sx = (bed[i + 1] - bed[i - 1]) / (2 * CELL),
     sz = (bed[i + N] - bed[i - N]) / (2 * CELL);
   const slope = hypot(sx, sz);
@@ -168,6 +231,7 @@ for (let i = N; i < bed.length - N; i++) {
     z: coord(Math.floor(i / N)),
     nx: sx / slope,
     nz: sz / slope,
+    spill: smoothstep(beach[i] - SEA, -1.12, -0.5),
     slope,
     uphill,
   });
@@ -223,7 +287,7 @@ export class Surf {
     }
   }
   shore(sim, dt) {
-    const { height, previous, direction, strength } = this.waves;
+    const { height, previous, direction, strength, roll, phase } = this.waves;
     const vigor = clamp(sim.wind.velocity.length() / 40, 0, 1);
     this.impacts.length = 0;
     // Transport the last wash with a rising crest. Once the crest has passed,
@@ -232,6 +296,7 @@ export class Surf {
     this.foam = this.backwash;
     this.backwash = old;
     this.foam.fill(0);
+    const cling = exp(-dt / 1.9), afloat = exp(-dt / 2.35);
     for (const site of sites) {
       const { i, x, z, nx, nz, slope } = site;
       const h = height[i],
@@ -239,20 +304,26 @@ export class Surf {
         rise = h - previous[i];
       this.wet[i] = max(h, this.wet[i] - dt * 0.065);
       const facing = nx * direction.x + nz * direction.z;
-      const rough = clamp((slope - 0.35) * 1.5, 0, 1);
       const crest = h - SEA;
       const breaking = max(0, facing) * smoothstep(crest, 0.012, 0.17);
+      // The downturned lip spills ahead of the peak (negative cosine).
+      // Entrained bubbles ride the return flow even after the peak passes.
+      const spill = roll[i] * site.spill * smoothstep(-phase[i], -0.06, 0.09) * smoothstep(depth, -0.02, 0.15);
       const receding = rise < 0;
       const u = receding ? -nx : direction.x,
         v = receding ? -nz : direction.z;
-      const drift = min(0.12, Math.abs(rise) * 7);
+      // Stranded foam sticks at the high-water mark. Only the part still
+      // afloat can be pulled back down the beach with the undertow.
+      const drift = min(0.12, Math.abs(rise) * 7) * smoothstep(depth, -0.02, 0.09);
       const residual =
         old[i] +
         drift *
           (Math.abs(u) * (old[u > 0 ? i - 1 : i + 1] - old[i]) +
             Math.abs(v) * (old[v > 0 ? i - N : i + N] - old[i]));
       this.foam[i] = max(
-        residual * (depth < -0.07 ? 0.92 : 0.991),
+        this.foam[i],
+        residual * (depth < 0 ? cling : afloat),
+        spill * 0.59,
         breaking * (1 - smoothstep(depth, 0.2, 1.05)) * smoothstep(depth, -0.16, 0.045)
       );
       if (this.ready[i] > sim.time || facing < 0.14 || strength < 0.025 || rise <= 0 || crest < 0.025)
@@ -260,16 +331,25 @@ export class Surf {
       // A face can span the whole tidal range inside one grid cell. Intersect
       // its slope with the advancing surface, including those steep faces.
       const level = max(bed[i], SEA + 0.045);
-      if (h < level || previous[i] >= level || depth > min(0.42, slope * CELL * 0.98)) continue;
-      const edge = site.uphill.find(([u, v]) => bed[i + u + v * N] >= height[i + u + v * N]);
+      if (h < level || previous[i] >= level || depth > min(0.72, slope * CELL * 1.35)) continue;
+      let edge;
+      for (const candidate of site.uphill) {
+        const index = i + candidate[0] + candidate[1] * N;
+        if (bed[index] >= height[index]) {
+          edge = candidate;
+          break;
+        }
+      }
       if (!edge) continue;
       const [a, b] = edge,
         next = i + a + b * N;
       const t = depth / (depth + bed[next] - height[next] || 1);
       const px = x + a * t * CELL,
         pz = z + b * t * CELL;
+      const rough = clamp((slope - 0.35) * 1.5, 0, 1);
       if (this.random(0, 1) > 0.38 + 0.6 * rough) continue;
-      this.burst(px, h + (height[next] - h) * t, pz, nx, nz, rough, breaking, vigor);
+      const strike = clamp(facing * rise / dt, 0, 1);
+      this.burst(px, h + (height[next] - h) * t, pz, nx, nz, rough, max(breaking, strike), vigor);
       for (let a = -2; a <= 2; a++)
         for (let b = -2; b <= 2; b++) {
           const j = i + a * N + b;
@@ -280,17 +360,24 @@ export class Surf {
   }
   burst(x, y, z, nx, nz, rough, power, vigor, owner = null) {
     const rng = this.random;
-    const count = Math.floor(3 + rough * 12 + power * 7 + vigor * 12);
+    const fan = rough * (0.32 + power * 0.68);
+    const count = Math.floor(3 + rough * 12 + power * 6 + vigor * 10 + fan * 19);
     this.impacts.push({ x, y, z, rough, object: owner?.id });
     const jet =
-      (1.15 + rough * 2.35 + power + vigor * (1.9 + 2.35 * rough)) * min(1, this.waves.strength * 6);
+      (1.15 + rough * 2.35 + power + vigor * (1.9 + 2.35 * rough) + 4.7 * fan) *
+      min(1, this.waves.strength * 6);
     for (let j = 0; j < count && this.drops.length < MAX_SPRAY; j++) {
-      const across = rng(-1, 1) * (0.5 + vigor * 1.3);
-      const along = rng(-0.36, 0.18) * jet;
+      // The centre of the fan shoots up the face. The edges peel out
+      // sideways and the light veil separates from the heavier arcs.
+      const spread = rng(-1, 1);
+      const across = spread * (0.5 + vigor * 1.3 + fan * 3.2);
+      const along = rng(-0.34, 0.16 - 0.18 * fan) * jet;
       const fine = rng(0, 1) < 0.23;
-      const vel = new Vector3(nx * along + nz * across, jet * rng(0.42, 1.08), nz * along - nx * across);
+      const lift = jet * rng(0.42, 1.08) * (1 - 0.38 * fan * spread * spread);
+      const vel = new Vector3(nx * along + nz * across, lift, nz * along - nx * across);
       const pos = new Vector3(x - nx * 0.08, y + 0.04, z - nz * 0.08);
-      this.drops.push({ pos, prev: pos.clone(), vel, age: 0, fine, size: rng(0.022, 0.071), owner });
+      const size = rng(0.022, 0.071) * (1 + fan * 0.45);
+      this.drops.push({ pos, prev: pos.clone(), vel, age: 0, fine, size, owner });
     }
   }
   advance(sim, dt) {

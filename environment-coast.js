@@ -116,4 +116,7 @@ function stamp(field, r) {
 
 export const bed = new Float32Array(N * N);
 for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) bed[z * N + x] = groundHeight(coord(x), coord(z));
+// A crest rolls over the broad underwater slope. Individual rocks interrupt
+// the sheet and take impacts without making the whole wave fold around them.
+export const beach = bed.slice();
 for (const r of rocks) stamp(bed, r);

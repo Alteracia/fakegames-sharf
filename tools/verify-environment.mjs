@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { Vector3 } from 'three';
 import Ammo from './physics.mjs';
 import { Environment, STEP, thermal, exchange, randomStream } from '../environment-model.js';
-import { SEA, bed, sample as atBed } from '../environment-coast.js';
+import { SEA, bed, beach, sample as atBed } from '../environment-coast.js';
 import { MAX_SPRAY, Surf } from '../environment-surf.js';
 import {
   obstacle,
@@ -265,7 +265,31 @@ for (const bearing of [0, 42, 90, 180, 270]) {
     assert.ok(windward > lee * 2, 'rock shelters water behind it');
   }
 }
+let stranded = [];
 coast(12, 0, 180, (sim) => {
+  const { waves, foam, wet } = sim.surf;
+  if (sim.tick === 48) {
+    let curling = false, plunging = false;
+    waves.crests((a, b) => {
+      for (const [x, z, y, roll, fall] of [a, b]) {
+        assert.ok(Math.abs(waves.at(x, z) - y) < 1e-5, 'lip starts on the moving surface');
+        if (roll < 0.4) continue;
+        assert.ok(z > 0 && y > SEA, 'only exposed crests curl');
+        if (fall < 0.2) curling = true;
+        if (fall > 0.8) plunging = true;
+      }
+    });
+    assert.ok(curling && plunging, 'curl builds offshore and spills in shallow water');
+    for (let i = 0; i < bed.length; i++) {
+      if (bed[i] === beach[i] && foam[i] > 0.6 && wet[i] > bed[i] && waves.height[i] < bed[i] - 0.08)
+        stranded.push(i);
+    }
+    assert.ok(stranded.length, 'receding surf exposes foamy sand');
+  }
+  if (sim.tick > 48 && sim.tick <= 84) {
+    stranded = stranded.filter((i) => waves.height[i] < bed[i] && foam[i] > 0.32);
+    assert.ok(stranded.length, 'foam persists on continuously exposed sand');
+  }
   if (sim.tick === 60) sim.wind.trigger();
   if (sim.tick === 180) {
     assert.ok(!sim.brazier.burning && sim.brazier.wetness > 0, 'well-timed spray extinguishes brazier');
@@ -303,12 +327,21 @@ coast(0, 0, 480, (sim) => {
   }
   if (sim.tick === 480) {
     assert.ok(sim.surf.waves.strength < 0.005 && sim.surf.drops.length === 0, 'surf settles after calm');
+    sim.surf.waves.crests(() => assert.fail('calm water should have no rolling lips'));
+    assert.ok(sim.surf.foam.every((f) => f < 0.25), 'residual foam dissipates');
     assert.ok(
       sim.posts.every((p) => p.wetness === 0),
       'the posts dry after the last splash'
     );
   }
 });
+// Apply identical incoming waves to a beach and a steep rock.
+function launchSpeed(rough) {
+  const surf = new Surf(windVector(0, 12), randomStream(42));
+  surf.burst(0, SEA, 20, 0, -1, rough, 0.65, 0.3);
+  return Math.max(...surf.drops.map((drop) => drop.vel.y));
+}
+assert.ok(launchSpeed(1) > 2 * launchSpeed(0), 'steep rock throws a higher plume than sand');
 function movingBreakwater() {
   const panel = Object.assign(obstacle(v(0, SEA, 27), v(2, 1.6, 0.4)), { id: 'Panel', water: 0 });
   const sea = new Surf(windVector(0, 12), randomStream(123));

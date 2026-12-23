@@ -72,7 +72,8 @@ function wetShore(material, uniforms) {
         `#include <roughnessmap_fragment>
       if(bankPos.y<sea+1.08) {
         vec2 uvBank=bankPos.xz/(cell*count)+.5;
-        float stain=texture2D(surface,uvBank).a*1.6-.8+sea;
+        vec4 wash=texture2D(surface,uvBank);
+        float stain=wash.a*1.6-.8+sea;
         vec2 stoneUV=bankPos.xz+bankPos.y*vec2(.36,.63);
         float noise=texture2D(grain,stoneUV*.83).b;
         float tide=1.-smoothstep(stain-.055,stain+.045,bankPos.y+.08*(noise-.55));
@@ -85,8 +86,146 @@ function wetShore(material, uniforms) {
         diffuseColor.rgb*=.71+.28*noise+.34*strata;
         diffuseColor.rgb*=mix(vec3(1.),vec3(.32,.44,.53),tide);
         roughnessFactor=mix(roughnessFactor,.24+.17*noise,tide);
+        // A broken high-water line remains on exposed sand and on the
+        // seaward faces of rocks. Drying dissolves the thinner islands first.
+        float film=tide*wash.b;
+        float bubbles=texture2D(grain,stoneUV*1.95+.13*strata).b;
+        float lace=film+.67*noise+.38*bubbles-1.11;
+        float residue=smoothstep(-.075,.055,lace)*smoothstep(.08,.38,film);
+        diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.88,.99,.97),residue*.93);
       }`
       );
+  };
+}
+
+// Each segment of the crest contour carries one cross section, from the
+// back of the wave, over the lip and back under it. Both ends are submerged.
+// The fourth column controls the transition from clear water to whitewater.
+function breakers(scene, uniforms) {
+  const profile = [
+    // travel, lift, fraction of plunge, froth
+    [-1.12, -0.05, 0, 0],
+    [-0.81, 0.035, 0, 0],
+    [-0.52, 0.143, 0, 0.03],
+    [-0.26, 0.277, 0, 0.08],
+    [-0.06, 0.376, 0.01, 0.16],
+    [0.13, 0.439, 0.05, 0.31],
+    [0.28, 0.456, 0.12, 0.43],
+    [0.42, 0.442, 0.23, 0.55],
+    [0.54, 0.39, 0.39, 0.72],
+    [0.62, 0.31, 0.59, 0.9],
+    [0.657, 0.231, 0.79, 1],
+    [0.655, 0.162, 0.95, 1],
+    [0.618, 0.123, 1, 0.95],
+    [0.55, 0.135, 0.96, 0.8],
+    [0.51, 0.202, 0.77, 0.58],
+    [0.44, 0.252, 0.55, 0.31],
+    [0.35, 0.282, 0.36, 0.15],
+    [0.25, 0.271, 0.22, 0.07],
+    [0.17, 0.211, 0.12, 0],
+    [0.115, 0.118, 0.05, 0],
+    [0.094, 0.014, 0, 0],
+    [0.093, -0.055, 0, 0],
+  ];
+  const geo = new T.InstancedBufferGeometry();
+  const points = [], shapes = [], indices = [];
+  for (let k = 0; k < profile.length; k++) {
+    const [x, y, fall, foam] = profile[k];
+    points.push(x, y, 0, x, y, 1);
+    shapes.push(fall, foam, fall, foam);
+    if (k) {
+      const i = 2 * k;
+      indices.push(i - 2, i - 1, i, i, i - 1, i + 1);
+    }
+  }
+  geo.setIndex(indices);
+  geo.setAttribute('position', new T.Float32BufferAttribute(points, 3));
+  geo.setAttribute('shape', new T.Float32BufferAttribute(shapes, 2));
+  const capacity = 4096;
+  function attribute(name, width) {
+    const attr = new T.InstancedBufferAttribute(new Float32Array(capacity * width), width);
+    geo.setAttribute(name, attr.setUsage(T.DynamicDrawUsage));
+    return attr;
+  }
+  const left = attribute('leftEdge', 4),
+    right = attribute('rightEdge', 4),
+    plunge = attribute('plunge', 2);
+  const travel = new T.Vector2();
+  const mat = new T.ShaderMaterial({
+    side: T.DoubleSide,
+    transparent: true,
+    forceSinglePass: true,
+    uniforms: { ...uniforms, travel: { value: travel } },
+    vertexShader: `
+      attribute vec4 leftEdge,rightEdge;
+      attribute vec2 shape,plunge;
+      uniform vec2 travel;
+      uniform float count,cell,sea,clock;
+      uniform sampler2D surface,grain;
+      varying vec3 worldPos;
+      varying vec4 roll;
+      void main(){
+        vec4 root=mix(leftEdge,rightEdge,position.z);
+        float fall=mix(plunge.x,plunge.y,position.z);
+        float n=texture2D(grain,root.xy*.47+clock*.08).b-.5;
+        float scallop=texture2D(grain,root.xy*1.1-clock*.14).b-.5;
+        float scale=root.w*(.58+1.6*clamp(root.z-sea,0.,.44));
+        float gravity=smoothstep(.12,1.,fall+.36*n+.19*scallop);
+        float span=position.x*(.78+.36*smoothstep(.0,.56,fall))+.18*shape.x*gravity;
+        vec2 p=root.xy+travel*scale*(span+(n*.27+scallop*.15)*shape.y);
+        float water=sea+texture2D(surface,.5+p/(count*cell)).r*1.6-.8;
+        float lift=position.y*(.87-.61*gravity)-shape.x*gravity*.58;
+        lift+=(.22*n+.1*scallop)*shape.y;
+        float arch=smoothstep(.04,.51,position.x)*(1.-gravity);
+        worldPos=vec3(p.x,mix(water,root.z,arch)+scale*lift-.009,p.y);
+        roll=vec4(shape.y,scale,gravity,position.y);
+        gl_Position=projectionMatrix*viewMatrix*vec4(worldPos,1.);
+      }`,
+    fragmentShader: `
+      uniform sampler2D grain;
+      uniform float clock;
+      uniform vec2 drift,travel;
+      varying vec3 worldPos;
+      varying vec4 roll;
+      void main(){
+        vec2 p=worldPos.xz-drift*.53-worldPos.y*travel*1.16;
+        vec3 rough=texture2D(grain,p*.74).rgb-.5;
+        float bubbles=texture2D(grain,p*1.98+rough.rg*.045-clock*.06).b-.5;
+        vec3 N=normalize(cross(dFdx(worldPos),dFdy(worldPos)));
+        N=normalize(N+vec3(rough.r,.18*bubbles,rough.g)*.43);
+        float light=dot(N,normalize(vec3(-.86,.52,.32)));
+        float facing=max(0.,dot(N,normalize(cameraPosition-worldPos)));
+        float rim=pow(1.-min(1.,facing),3.);
+        float shade=smoothstep(-.32,.82,N.y+.35*light);
+        vec3 body=mix(vec3(.005,.20,.27),vec3(.027,.51,.55),shade);
+        body+=vec3(.15,.23,.24)*(.59*rim+rough.b*.76+.17*light);
+        float cap=smoothstep(.28,.45,roll.w);
+        float mass=roll.x*(.54+.23*roll.z)+.18*roll.z+.36*cap+rough.b*1.12+bubbles*.81;
+        float white=smoothstep(.31,.53,mass);
+        vec3 snow=mix(vec3(.31,.67,.73),vec3(.98,1.,.98),.22+.42*shade+.34*mass+bubbles*.33);
+        vec3 col=mix(max(body,vec3(.0)),snow,white);
+        float alpha=smoothstep(.016,.52,roll.y)*smoothstep(.016,.31,roll.w+.115*bubbles+.055*white);
+        alpha*=.56+.44*white;
+        if(alpha<.015) discard;
+        gl_FragColor=vec4(col,alpha);
+        #include <colorspace_fragment>
+      }`,
+  });
+  const mesh = new T.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -1;
+  scene.add(mesh);
+  return (waves) => {
+    travel.set(waves.direction.x, waves.direction.z).normalize();
+    let n = 0;
+    waves.crests((a, b) => {
+      if (n === capacity) return;
+      left.setXYZW(n, a[0], a[1], a[2], a[3]);
+      right.setXYZW(n, b[0], b[1], b[2], b[3]);
+      plunge.setXY(n++, a[4], b[4]);
+    });
+    geo.instanceCount = n;
+    left.needsUpdate = right.needsUpdate = plunge.needsUpdate = true;
   };
 }
 
@@ -119,10 +258,10 @@ function spray(scene, grain) {
         vec2 vel=(modelViewMatrix*vec4(speed.xyz,0.)).xy;
         vec2 axis=normalize(vel+vec2(.0001,.0002));
         float age=origin.w, mist=step(speed.w,0.), radius=abs(speed.w);
-        float sheet=1.-smoothstep(.0,.28,age);
-        float width=radius*(.86+3.1*sheet);
-        float len=width*(1.3+min(2.6,.24*length(vel)));
-        vec2 size=mix(vec2(width,len),vec2(.27+age*.53,.37+age*.54),mist);
+        float sheet=1.-smoothstep(.04,.36,age);
+        float width=radius*(.65+2.25*sheet);
+        float len=width*(1.32+min(3.,.36*length(vel)));
+        vec2 size=mix(vec2(width,len),vec2(.35+age*.78,.43+age*.81),mist);
         center.xy+=mat2(axis.y,-axis.x,axis.x,axis.y)*(position.xy*size);
         coord=uv-.5;
         info=vec3(age,mist,radius);
@@ -135,9 +274,9 @@ function spray(scene, grain) {
       void main(){
         float age=info.x, mist=info.y;
         float n=texture2D(grain,coord*.79+info.z*10.+age*.18).b-.5;
-        float edge=length(coord*vec2(1.-coord.y*.58,1.))+.16*n;
-        float drop=(1.-smoothstep(.29,.48,edge))*(1.-smoothstep(.35,1.16,age))*.92;
-        float haze=(1.-smoothstep(.02,.53,edge))*(1.-smoothstep(.06,.83,age))*(.27+.29*n);
+        float edge=length(coord*vec2(1.-coord.y*.87,1.))+.32*n;
+        float drop=(1.-smoothstep(.22,.48,edge))*(1.-smoothstep(.35,1.16,age))*.84;
+        float haze=(1.-smoothstep(.02,.53,edge))*(1.-smoothstep(.09,.9,age))*(.33+.53*n);
         float alpha=mix(drop,haze,mist);
         gl_FragColor=vec4(mix(vec3(.64,.9,.95),vec3(1.,.99,.91),.54+coord.y+n*.32),alpha);
         #include <colorspace_fragment>
@@ -145,7 +284,7 @@ function spray(scene, grain) {
   });
   const mesh = new T.Mesh(geo, mat);
   mesh.frustumCulled = false;
-  mesh.renderOrder = -1;
+  mesh.renderOrder = 0;
   scene.add(mesh);
   return (drops) => {
     geo.instanceCount = drops.length;
@@ -239,7 +378,8 @@ export function createWater(scene) {
       float paint=.68*broad+.32*grainy;
       float fringe=(1.-smoothstep(.0,.25,depth))*(.12+min(.42,breeze));
       float whitecap=smoothstep(.125,.34,elev+breeze*.07)*(.47+.25*breeze)*(.63+.6*broad);
-      float coverage=max(f.b+fringe,whitecap)+.09*fleck.b;
+      whitecap*=.4+.6*smoothstep(1.3,2.1,depth);
+      float coverage=max(f.b*.82+fringe*.72,whitecap)+.09*fleck.b;
       float shape=min(coverage,.74)+paint*1.07-.94;
       float lace=smoothstep(.0,.045,shape);
       float foam=max(lace,.5*smoothstep(-.21,.04,shape))*smoothstep(.0,.13,coverage);
@@ -254,6 +394,7 @@ export function createWater(scene) {
   const lake = new T.Mesh(geo, material);
   lake.renderOrder = -2;
   scene.add(lake);
+  const updateBreakers = breakers(scene, material.uniforms);
   const updateSpray = spray(scene, material.uniforms.grain);
   const update = (sim) => {
     const { waves, foam, wet } = sim.surf;
@@ -266,6 +407,7 @@ export function createWater(scene) {
       bytes[i * 4 + 3] = Math.round(127.5 + (wet[i] - SEA) * 159.375);
     }
     map.needsUpdate = true;
+    updateBreakers(waves);
     updateSpray(sim.surf.drops);
   };
   update.wet = (mat) => wetShore(mat, material.uniforms);
