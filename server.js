@@ -21,11 +21,13 @@ for (const name of [
   'environment-wind.js',
   'environment-model.js',
   'environment-trees.js',
+  'environment-branches.js',
   'environment-vegetation.js',
   'environment-undergrowth.js',
   'environment-physics.js',
   'environment-scene.js',
   'environment-landscape.js',
+  'environment-ground.js',
   'environment-water.js',
   'environment-water-maps.js',
   'environment-splash.js',
@@ -50,7 +52,15 @@ for (const name of [
   'CREDITS.md',
 ])
   routes.set('/' + name, name);
+for (const name of ['leafy_grass', 'gravelly_sand']) {
+  for (const map of ['base.webp', 'normal.jpg', 'arh.webp']) {
+    const file = 'terrain/' + name + '-' + map;
+    routes.set('/' + file, file);
+  }
+}
 const types = {
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.glb': 'model/gltf-binary',
   '.wasm': 'application/wasm',
   '.html': 'text/html',

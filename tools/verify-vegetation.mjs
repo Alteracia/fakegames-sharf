@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { Vector3 } from 'three';
 import Ammo from './physics.mjs';
-import { Environment } from '../environment-model.js';
+import { Environment, randomStream, STEP } from '../environment-model.js';
+import { BranchRig } from '../environment-branches.js';
+import { scrub } from '../environment-undergrowth.js';
+import { grassCover } from '../environment-ground.js';
 import { section } from '../environment-trees.js';
 import { treeGeometry } from '../environment-vegetation.js';
 import { sampleWind, pose, firstContact } from '../environment-wind.js';
@@ -9,6 +12,17 @@ import { SEA, bed, sample } from '../environment-coast.js';
 
 const advance = (s, n) => { for (let i = 0; i < n; i++) s.step(); };
 const V = (x, y, z) => new Vector3(x, y, z);
+
+// Both the terrain material and the scatter pass sample this field.
+for (const z of [-8, -6, -2, 0, 9]) {
+  const centre = 1 + .85 * Math.sin(.44 * z);
+  const profile = Array.from({ length: 31 }, (_, i) => grassCover(centre + i * .05, z));
+  assert.ok(profile.every(v => v >= 0 && v <= 1));
+  assert.ok(profile[0] < .25 && profile.at(-1) > .9, 'worn trail with a grassy verge');
+  assert.ok(profile.filter(v => v > .25 && v < .75).length >= 3, 'room for interleaved ground details');
+}
+assert.equal(grassCover(0, 6.25), 0, 'camp clearing');
+assert.equal(grassCover(1, 15), 1, 'trails fade before the shore');
 
 function checkStructure(t) {
   const { leader, limbs, height, cut } = t;
@@ -33,6 +47,46 @@ function checkStructure(t) {
   }
 }
 
+function checkBindings(rig, g) {
+  const { plant, uv, position, branch } = g.attributes;
+  assert.equal(branch.count, position.count);
+  const wood = new Set();
+  let twig, leaves = 0;
+  for (let i = 0; i < branch.count; i++) {
+    const id = branch.getX(i);
+    assert.ok(id < rig.joints.length);
+    if (!plant.getY(i)) {
+      wood.add(id);
+      continue;
+    }
+    if (uv.getY(i) === 0) {
+      twig = id;
+      leaves++;
+      assert.equal(rig.joints[id].order, 4);
+      assert.ok(wood.has(id), 'leaf and its supporting twig share a joint');
+    }
+    assert.equal(id, twig, 'all corners of a leaf move together');
+  }
+  assert.ok(leaves > 0);
+}
+
+function checkJoints(rig) {
+  const data = new Float32Array(8 * rig.joints.length);
+  rig.writePalette(data);
+  assert.ok(data.every(Number.isFinite));
+  const moved = new Set();
+  for (let i = 1; i < rig.joints.length; i++) {
+    const j = rig.joints[i];
+    const parentPoint = j.pivot.clone().applyQuaternion(j.parent.rotation).add(j.parent.offset);
+    const pivot = rig.transform(i, j.pivot, V());
+    const tip = rig.transform(i, j.end, V());
+    assert.ok(pivot.distanceTo(parentPoint) < 1e-8, 'no gap at the moving joint');
+    assert.ok(Math.abs(tip.distanceTo(pivot) - j.end.distanceTo(j.pivot)) < 1e-8, 'no stretching');
+    if (j.angle.length() > 0.001) moved.add(j.order);
+  }
+  for (const order of [1, 2, 4]) assert.ok(moved.has(order), 'independent motion at level ' + order);
+}
+
 const sim = new Environment(Ammo);
 try {
   assert.equal(sim.fallenObstacles().length, 0);
@@ -43,6 +97,8 @@ try {
     assert.ok(t.trunk.fuel && t.crown.fuel && t.wood.length);
     assert.ok(!sim.physics.bodies.has(t.crown), 'the canopy cannot prop up a fallen tree');
     const g = treeGeometry(t);
+    t.rig.bind(g.userData.shoots);
+    checkBindings(t.rig, g);
     assert.ok(g.attributes.position.array.every(Number.isFinite));
     assert.ok(g.attributes.normal.array.every(Number.isFinite));
     assert.ok(g.drawRange.start > 0 && g.drawRange.start === g.userData.closeStart);
@@ -59,6 +115,11 @@ try {
     g.dispose();
   }
   advance(sim, 35);
+  for (const t of sim.trees) {
+    checkJoints(t.rig);
+    // Keep fine detail on the tree used in the falling test.
+    if (t.id !== 'Oak') t.rig.bind([]);
+  }
   assert.equal(sim.leaves.length, 0);
   sim.setSeason('Autumn');
   advance(sim, 35);
@@ -91,6 +152,7 @@ try {
     advance(sim, 180);
     const drift = Math.hypot(oak.trunk.center.x - before.x, oak.trunk.center.z - before.z);
     assert.ok(drift < 0.02, 'gust displacement ' + drift + ' m');
+    assert.ok(oak.rig.joints.slice(1).every(j => j.angle.length() < 0.001), 'resting branches ignore gusts');
     assert.equal(sim.leaves.length, 0);
   }
   for (const species of ['pine','spruce','birch','aspen','oak'])
@@ -136,5 +198,67 @@ try {
 const reset = new Environment(Ammo);
 assert.equal(reset.fallenObstacles().length, 0);
 assert.equal(reset.physics.free.length, 0);
+const birch = reset.byId.get('Birch').owner;
+const { rig } = birch;
+const geometry = treeGeometry(birch);
+rig.bind(geometry.userData.shoots);
+geometry.dispose();
+const bush = scrub(randomStream(561));
+const shrubs = [[0, 0, 0, 1, 0], [3, 0, 0, 0.4, Math.PI / 2], [6, 0, 0, 1, Math.PI]]
+  .map(site => BranchRig.shrub(site, bush.userData.shoots));
+checkBindings(shrubs[0], bush);
+const { branch, position, plant } = bush.attributes;
+for (let i = 0; i < position.count; i++) {
+  if (plant.getX(i) === 0) assert.equal(branch.getX(i), 0, 'cane roots are fixed');
+}
+bush.dispose();
+const field = {
+  time: 0, wind: { velocity: V(18, 0, 0) },
+  local(p, tree, out) {
+    // The third shrub is fully sheltered.
+    return !tree && p.x > 4.5 ? out.setScalar(0) : out.copy(this.wind.velocity);
+  },
+};
+function bend(n) {
+  for (let i = 0; i < n; i++) {
+    field.time += STEP;
+    rig.step(field, STEP);
+    for (const shrub of shrubs) shrub.step(field, STEP);
+  }
+}
+bend(90);
+checkJoints(rig);
+function drift(shrub) {
+  const sum = V();
+  for (const [i, j] of shrub.joints.entries()) {
+    if (j.order === 4) sum.add(shrub.transform(i, j.end, V()).sub(j.end));
+  }
+  return sum.applyQuaternion(shrub.plant.rotation).x;
+}
+const stride = shrubs[0].joints.length;
+const poses = new Float32Array(stride * 8 * shrubs.length);
+for (const [i, shrub] of shrubs.entries()) shrub.writePalette(poses, i * stride);
+for (const [i, shrub] of shrubs.entries()) {
+  const expected = new Float32Array(stride * 8);
+  shrub.writePalette(expected);
+  assert.deepEqual(poses.subarray(i * stride * 8, (i + 1) * stride * 8), expected);
+}
+assert.ok(shrubs[2].joints.slice(1).every(j => j.angle.length() === 0), 'shelter stops all wind motion');
+for (const shrub of shrubs.slice(0, 2)) {
+  checkJoints(shrub);
+  assert.ok(drift(shrub) > 0, 'rotated shrubs bend downwind in world space');
+}
+field.wind.velocity.negate();
+bend(90);
+assert.ok(shrubs.slice(0, 2).every(s => drift(s) < 0), 'shoots follow wind reversal');
+shrubs[0].reset();
+assert.ok(shrubs[0].joints.slice(1).every(j => !j.angle.length() && !j.velocity.length()), 'reset clears inertia');
+field.wind.velocity.setScalar(0);
+bend(1);
+for (const r of [rig, shrubs[1]])
+  assert.ok(r.joints.some(j => j.order === 4 && j.angle.length() > 0.05), 'shoots keep moving in a lull');
+bend(240);
+for (const r of [rig, ...shrubs])
+  assert.ok(r.joints.slice(1).every(j => j.angle.length() < 0.001), 'springs settle in still air');
 reset.dispose();
-console.log('Vegetation geometry, seasons, wind, falling wood, obstacle queries, cooling and flotation passed.');
+console.log('Tree and shrub motion, seasons, wind, falling wood, obstacle queries, cooling and flotation passed.');

@@ -38,13 +38,17 @@ for (const id of ids) {
   geometry.userData = {};
   const mesh = new Mesh(geometry, new MeshStandardMaterial({ vertexColors: true, side: DoubleSide }));
   mesh.name = id;
-  mesh.userData = { species: tree.species, cutHeight: tree.cut, units: 'm' };
+  mesh.userData = {
+    species: tree.species, cutHeight: tree.cut, units: 'm',
+    structuralCount: tree.rig.structuralCount, shoots: original.userData.shoots,
+  };
   const binary = await new GLTFExporter().parseAsync(mesh, { binary: true });
   const url = URL.createObjectURL(new Blob([binary], { type: 'model/gltf-binary' }));
   try {
     const loaded = await artistMesh(url, tree);
     assert.equal(loaded.geometry.index.count, original.index.count - original.drawRange.start);
-    for (const key of ['position','plant','uv','color']) {
+    assert.deepEqual(loaded.geometry.userData.shoots, original.userData.shoots);
+    for (const key of ['position','plant','branch','uv','color']) {
       const expected = original.getAttribute(key).array;
       const actual = loaded.geometry.getAttribute(key).array;
       assert.equal(actual.length, expected.length);

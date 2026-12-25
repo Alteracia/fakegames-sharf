@@ -30,3 +30,7 @@ These extracts use the same character skeleton as the base clips. The conversion
 **Character** uses the supplied `boy-updated/boy character 3d model.glb` in place. The motion license applies to the ACCAD material. It does not grant rights to the supplied character.
 
 **Rendering** uses the repository’s installed [Three.js](https://threejs.org/) package under its [MIT license](https://github.com/mrdoob/three.js/blob/r180/LICENSE).
+
+## Island ground materials
+
+[Leafy Grass](https://polyhaven.com/a/leafy_grass) by Charlotte Baglioni and [Gravelly Sand](https://polyhaven.com/a/gravelly_sand) by Dario Barresi come from [Poly Haven under CC0](https://polyhaven.com/license). The files in `terrain/` use 2K diffuse maps converted to WebP, 1K OpenGL normals and 1K lossless WebP data maps. The red and green channels of each `-arh.webp` are ambient occlusion and roughness from the ARM map. The blue channel is the displacement map.

@@ -100,6 +100,8 @@ const vec = (x, y, z) => new T.Vector3(x, y, z);
 const northShore = vec(-6.76, -0.77, 19.2);
 const breakers = vec(-8.1, -0.82, 21.08);
 const grove = vec(-7.3, 2.76, -6.63);
+const shrubs = vec(6.4, 0.39, 5.6);
+const trail = vec(1.04, 0, -6.05);
 function layout() {
   camera.aspect = innerWidth / innerHeight;
   camera.fov = T.MathUtils.clamp(43 / camera.aspect, 43, 64);
@@ -124,6 +126,8 @@ function overview() {
 }
 function target() {
   if (focus === 'Grove') return grove;
+  if (focus === 'Shrubs') return shrubs;
+  if (focus === 'Trail') return trail;
   if (focus === 'North Shore') return northShore;
   if (focus === 'Breakers') return breakers;
   if (focus === 'Chime') return sim.chime.center;
@@ -139,6 +143,8 @@ function select(id) {
   if (!id) return;
   const offset = {
     Grove: [8.48, -1.16, -4.44],
+    Shrubs: [-1.76, 0.29, -0.45],
+    Trail: [0.18, 1.65, 1.16],
     'Shore pine': [10.7, 3.21, -2.8],
     Spruce: [3.8, 1.4, 11.6],
     Birch: [3.7, 1.15, 9.54],
@@ -404,9 +410,14 @@ function changeWind(value) {
 function reset() {
   const id = focus,
     oldTarget = id && target().clone();
+  const shoots = new Map(sim.trees.map(t => [t.id, t.rig.shoots]));
+  const shrubs = sim.shrubs;
   sim.dispose();
   silence();
   sim = new Environment(Ammo, wind.speed, wind.bearing);
+  for (const tree of sim.trees) tree.rig.bind(shoots.get(tree.id));
+  sim.shrubs = shrubs;
+  for (const shrub of shrubs) shrub.reset();
   sim.setSeason($('season').value);
   wind = sim.wind;
   if (id) {

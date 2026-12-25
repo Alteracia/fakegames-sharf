@@ -16,8 +16,14 @@ const autumn = { oak: 0xb14b20, birch: 0xe59a21, aspen: 0xffc235 };
 // A single vertex buffer serves both levels of detail. Indices run in
 // three ranges [distant only | common | close only].
 export class Sprigs {
-  constructor(rng) {
+  constructor(rng, structuralCount = 0) {
     this.rng = rng;
+    if (structuralCount) {
+      this.bindings = [];
+      this.shoots = [];
+      this.joint = 0;
+      this.structuralCount = structuralCount;
+    }
     this.positions = [];
     this.colors = [];
     this.uv = [];
@@ -30,18 +36,31 @@ export class Sprigs {
   }
   vertex(p, color, shade, u, w, bend, kind, seed) {
     this.positions.push(p.x, p.y, p.z);
+    if (this.bindings) this.bindings.push(this.joint);
     this.colors.push(color.r * shade, color.g * shade, color.b * shade);
     this.uv.push(u, w);
     this.traits.push(bend, kind, seed);
   }
+  // Bind the entire shoot, including its paper foliage, to one pivot.
+  // Child attachments are recorded in the same frame as the woody skeleton.
+  attach(path, parent, order) {
+    const root = path[0];
+    return this.addJoint(parent, root.p, path.at(-1).p, root.r, order);
+  }
+  addJoint(parent, pivot, end, radius, order) {
+    this.joint = this.structuralCount + this.shoots.length;
+    this.shoots.push([parent, pivot.toArray(), end.toArray(), radius, order]);
+    return this.joint;
+  }
   // Sweep a furrowed, tapering ring along a crooked twig. Keep the same
   // radial grooves along its length so the bark reads like scored clay.
-  rod(points, radii, color, sides, flex = 0, fine = false, tipFlex = flex) {
+  rod(points, radii, color, sides, flex = 0, fine = false, tipFlex = flex, joints) {
     const rng = this.rng, indices = fine ? this.near : this.main;
     const ridges = Array.from({ length: sides }, () => rng(0.86, 1.12));
     let length = 0, side;
     const seed = rng();
     for (let j = 0; j < points.length; j++) {
+      if (joints) this.joint = joints[j];
       const p = points[j], prev = points[Math.max(0, j - 1)];
       length += p.distanceTo(prev);
       const axis = points[Math.min(j + 1, points.length - 1)].clone().sub(prev).normalize();
@@ -90,6 +109,10 @@ export class Sprigs {
     for (const [name, data, size] of [
       ['position', this.positions, 3], ['color', this.colors, 3], ['uv', this.uv, 2], ['plant', this.traits, 3],
     ]) geo.setAttribute(name, new T.Float32BufferAttribute(data, size));
+    if (this.bindings) {
+      geo.setAttribute('branch', new T.Uint16BufferAttribute(this.bindings, 1));
+      geo.userData.shoots = this.shoots;
+    }
     geo.setIndex(this.main.concat(this.near));
     geo.computeVertexNormals();
     const normal = geo.attributes.normal;
@@ -137,6 +160,7 @@ function barkSweep(g, tree, path, color, sides, parent = null, roots = []) {
   let side, length = 0;
   for (let j = 0; j <= n; j++) {
     const { p, r, flex, y } = path[j], prev = path[Math.max(0, j - 1)].p;
+    if (path[j].joint !== undefined) g.joint = path[j].joint;
     const axis = path[Math.min(j + 1, n)].p.clone().sub(prev).normalize();
     if (stem) {
       // Horizontal cuts share a loop, grain and UVs with the stump.
@@ -306,9 +330,9 @@ const outlines = {
   aspen: [[0.23, 0.82], [0.52, 1.05], [0.83, 0.68]],
   oak: [[0.22, 0.63], [0.35, 0.41], [0.52, 0.96], [0.63, 0.67], [0.79, 0.88]],
 };
-function broadLeaf(g, root, a, size, color, shade, species) {
+export function broadLeaf(g, root, a, size, color, shade, species, tilt) {
   const { rng } = g, seed = rng();
-  const slope = rng(-0.94, 0.69) - (species === 'birch' ? 0.31 : 0);
+  const slope = tilt ?? (rng(-0.94, 0.69) - (species === 'birch' ? 0.31 : 0));
   const blade = radial(a, size, size * slope);
   const wing = radial(a + PI / 2, size * (species === 'aspen' ? 0.51 : 0.38), size * rng(-0.35, 0.35));
   const indices = g.near;
@@ -366,6 +390,7 @@ function broadSpray(g, t, branch, scale) {
     const fork = shoot([base.p, at(0.32, 0.27, 1), at(0.62, rng(0.37, 0.76), 0.35),
       at(0.8, 0.77, -0.3), at(1, 1, 0)], 8, Math.min(0.047, base.r * 0.56 + 0.007),
       base.flex, 0.72);
+    const forkJoint = g.attach(fork, base.joint, 3);
     if (fork[0].r > 0.018) barkSweep(g, t, fork, rgb(bark[species]), 8, base);
     else twig(g, fork, brown, 5, false);
     const tint = rgb(summer[species]).offsetHSL(rng(-0.029, 0.024), 0, rng(-0.052, 0.049));
@@ -385,6 +410,7 @@ function broadSpray(g, t, branch, scale) {
       const end = root.p.clone().add(radial(phi + 0.28, out * 1.44, upturn - drop));
       const stem = shoot(new T.CubicBezierCurve3(root.p, start, bow, end),
         birch ? 8 : 5, rng(0.0043, 0.009), root.flex, 0.97);
+      g.attach(stem, forkJoint, 4);
       twig(g, stem, brown, 3, true);
       const side = rng(-0.62, 0.62);
       const n = birch ? 15 : 12;
@@ -425,7 +451,7 @@ function needles(g, shoot, angle, scale, color, pine) {
   }
 }
 
-function coniferSpray(g, t, path, angle, scale) {
+function coniferSpray(g, t, path, angle, scale, parent = 0) {
   const { rng } = g, pine = t.species === 'pine';
   const color = rgb(summer[t.species]).offsetHSL(rng(-0.023, 0.025), 0, rng(-0.027, 0.055));
   const n = pine ? 14 : 18;
@@ -438,6 +464,7 @@ function coniferSpray(g, t, path, angle, scale) {
     const mid = base.p.clone().add(radial(phi + rng(-0.16, 0.16), reach * 0.61, rise * 0.46 - 0.042 * scale));
     const tip = base.p.clone().add(radial(phi, reach, rise));
     const spray = shoot([base.p, mid, tip], 3, 0.009 * scale, base.flex, 0.89);
+    g.attach(spray, base.joint ?? parent, 4);
     twig(g, spray, rgb(0x58432f), 3, true);
     needles(g, spray, phi, scale, color, pine);
   }
@@ -453,8 +480,9 @@ function pineFans(g, t, branch, scale) {
     const r = rng(0.24, 0.7) * scale, h = rng(0.08, 0.34) * scale;
     const fan = shoot([root.p, root.p.clone().add(radial(a + 0.23, r * 0.51, h * 0.18)),
       root.p.clone().add(radial(a, r, h))], 5, 0.017, root.flex, 0.63);
+    const fanJoint = g.attach(fan, root.joint, 3);
     twig(g, fan, rgb(0x674534), 5, false);
-    coniferSpray(g, t, fan, a, scale);
+    coniferSpray(g, t, fan, a, scale, fanJoint);
   }
 }
 
@@ -469,6 +497,7 @@ function spruceFill(g, tree, scale) {
     const r = (0.12 + 0.93 * (1 - f)) * scale, h = rng(-0.11, 0.23);
     const bough = shoot([root.p, root.p.clone().add(radial(a + 0.18, r * 0.53, h * 0.5 - 0.052)),
       root.p.clone().add(radial(a, r, h))], 4, r * 0.032, 0, 0.58);
+    const boughJoint = g.attach(bough, 0, 3);
     twig(g, bough, rgb(0x513b30), 4, false);
     const c = rgb(summer.spruce).multiplyScalar(rng(0.87, 1.29));
     for (let j = 0; j < 5; j++) {
@@ -477,6 +506,7 @@ function spruceFill(g, tree, scale) {
       const tip = base.p.clone().add(radial(phi, 0.12, -0.19));
       const spray = shoot([base.p, base.p.clone().lerp(tip, 0.46).addScaledVector(up, 0.043), tip],
         3, 0.006, base.flex, 0.84);
+      g.attach(spray, boughJoint, 4);
       twig(g, spray, rgb(0x51412e), 3, true);
       needles(g, spray, phi, scale * 0.79, c, false);
     }
@@ -486,7 +516,7 @@ function spruceFill(g, tree, scale) {
 export function treeGeometry(tree, stump = false) {
   const { leader, species, height } = tree;
   const rng = randomStream(tree.seed + 8);
-  const g = new Sprigs(rng), trunkColor = rgb(bark[species]);
+  const g = new Sprigs(rng, tree.rig.structuralCount), trunkColor = rgb(bark[species]);
   const path = stump ? tree.stumpPath : leader;
   const roots = rootFlare(g, tree, path, trunkColor);
   g.scars = [];
@@ -514,9 +544,52 @@ export function treeGeometry(tree, stump = false) {
 const terrain = new T.DataTexture(bed, N, N, T.RedFormat, T.FloatType);
 terrain.needsUpdate = true;
 
+export function branchPalette(material, count) {
+  const rows = Math.ceil(count / 64);
+  const data = new Float32Array(128 * rows * 4);
+  data[3] = 1; // identity transform for trunk, stump and roots
+  const pose = new T.DataTexture(data, 128, rows, T.RGBAFormat, T.FloatType);
+  pose.needsUpdate = true;
+  material.addEventListener('dispose', () => pose.dispose());
+  return pose;
+}
+
+// Each shrub uses a contiguous slice of the same texture. Apply the
+// joint in local space before Three transforms the instance or its shadow.
+export function skinBranches(shader, pose, stride = 0) {
+  shader.uniforms.branchPose = { value: pose };
+  shader.vertexShader = `
+    attribute float branch;
+    uniform highp sampler2D branchPose;
+    vec3 rotateJoint(vec4 q,vec3 p) {
+      return p + 2. * cross(q.xyz, cross(q.xyz,p) + q.w*p);
+    }
+    ` + shader.vertexShader.replace('#include <uv_vertex>', `
+    #include <uv_vertex>
+    int joint = int(branch) ${stride ? '+ gl_InstanceID * ' + stride : ''};
+    ivec2 address = ivec2((joint % 64)*2, joint / 64);
+    vec4 orientation = texelFetch(branchPose,address,0);
+    vec3 offset = texelFetch(branchPose,address + ivec2(1,0),0).xyz;
+    `).replace('#include <beginnormal_vertex>', `
+    #include <beginnormal_vertex>
+    objectNormal = rotateJoint(orientation,objectNormal);
+    #ifdef USE_TANGENT
+      objectTangent = rotateJoint(orientation,objectTangent);
+    #endif
+    `).replace('#include <begin_vertex>', `
+    #include <begin_vertex>
+    transformed = rotateJoint(orientation,position) + offset;
+    `);
+}
+
 function treeMaterial(mesh, t, stump) {
+  const { id } = t;
+  if (!stump) t.rig.bind(mesh.geometry.userData.shoots);
+  const pose = branchPalette(mesh.material, stump ? 1 : t.rig.joints.length);
+  mesh.geometry.computeBoundingSphere();
+  if (!stump) mesh.geometry.boundingSphere.radius += 1.25;
   const uniforms = {
-    season: { value: 0 }, time: { value: 0 }, air: { value: new T.Vector3() },
+    season: { value: 0 },
     stemHeight: { value: stump ? t.cut / 2 : t.cut + t.trunk.half.y },
     fallTint: { value: rgb(autumn[t.species] || summer[t.species]) },
     barkKind: { value: t.species === 'birch' ? 1 : t.species === 'aspen' ? 2 : t.conifer ? 3 : 0 },
@@ -526,9 +599,9 @@ function treeMaterial(mesh, t, stump) {
     Object.assign(shader.uniforms, uniforms);
     shader.vertexShader = `
       attribute vec3 plant;
-      uniform float season,time,fallen,gridWidth,stemHeight;
+      uniform float season,fallen,gridWidth,stemHeight;
       uniform sampler2D heights;
-      uniform vec3 air,fallTint;
+      uniform vec3 fallTint;
       varying vec4 twig;
       varying vec3 localWood;
       varying vec3 pigment;
@@ -538,25 +611,24 @@ function treeMaterial(mesh, t, stump) {
       twig = vec4(uv, plant.yz);
       localWood = position + vec3(0.,stemHeight,0.);
       pigment = vec3(1.);
-      facingUp = (mat3(modelMatrix)*normal).y;
+      facingUp = (mat3(modelMatrix)*rotateJoint(orientation,normal)).y;
       float flex = plant.x;
       if(plant.y > .5 && plant.y < 1.5){
         if ((season == 1. && plant.z < .22) || (season == 2. && plant.z < .973))
           transformed = vec3(0.);
         else if(season > .5) pigment = fallTint * (.72 + .62*plant.z) * vec3(3.3,3.8,5.);
       }
-      vec3 world = (modelMatrix*vec4(transformed,1.)).xyz;
-      float ripple = sin(time*3.1 + world.x*1.7 + world.z*1.23 + world.y*1.8);
-      vec3 shift = air * (flex*(.38 + .20*ripple) + .065*flex*flex*sin(time*6.2 + 4.*world.y));
       if (fallen > .5 && flex > 0.) {
+        vec3 world = (modelMatrix*vec4(transformed,1.)).xyz;
         float floorY = texture2D(heights, world.xz / gridWidth + .5).r;
         float contact = max(0.,floorY + .082 - world.y);
-        // Keep a thin compressed layer of twigs above the soil.
-        shift.y += contact * smoothstep(0.,.036,flex);
-        shift.xz += contact*.14 * normalize(world.xz-modelMatrix[3].xz+vec2(.0001));
+        // Ground compression is a contact correction after skinning.
+        vec3 shift = vec3(0.,contact * smoothstep(0.,.036,flex),0.);
+        shift.xz = contact*.14 * normalize(world.xz-modelMatrix[3].xz+vec2(.0001));
+        transformed += shift * mat3(modelMatrix);
       }
-      transformed += shift * mat3(modelMatrix);
       `);
+    skinBranches(shader, pose);
     if (depth) return;
     shader.fragmentShader = `
       varying vec4 twig;
@@ -642,8 +714,9 @@ function treeMaterial(mesh, t, stump) {
   mesh.customDepthMaterial = new T.MeshDepthMaterial({ depthPacking: T.RGBADepthPacking, side: T.DoubleSide });
   mesh.customDepthMaterial.onBeforeCompile = shader => shaderPatch(shader, true);
   mesh.castShadow = mesh.receiveShadow = true;
+  let lastTree, lastTick;
   return (sim, camera, low) => {
-    const tree = sim.byId.get(t.id).owner;
+    const tree = sim.byId.get(id).owner;
     const distance = camera.position.distanceTo(tree.trunk.center);
     const geo = mesh.geometry;
     if (geo.userData.distant) {
@@ -651,19 +724,81 @@ function treeMaterial(mesh, t, stump) {
       else geo.setDrawRange(geo.userData.closeStart, Infinity);
     }
     uniforms.season.value = seasons.indexOf(sim.season);
-    uniforms.time.value = sim.time;
     uniforms.fallen.value = !stump && tree.state !== 'standing' ? 1 : 0;
-    const air = uniforms.air.value;
-    if (stump) air.setScalar(0);
-    else {
-      sim.local(tree.crown.center, tree, air);
-      air.multiplyScalar((uniforms.fallen.value ? 0.021 : 1) * 0.36 / (14 + air.length()));
+    if (!stump && (tree !== lastTree || sim.tick !== lastTick)) {
+      tree.rig.writePalette(pose.image.data);
+      pose.needsUpdate = true;
+      lastTree = tree;
+      lastTick = sim.tick;
     }
   };
 }
 
-// A GLB is optional. Its local origin is the root (or cut for a snapped
-// tree); _PLANT stores flexibility, leaf class and stable thinning seed.
+// Older artist models only supplied _PLANT. A whole leaf must pick the
+// same joint even if a different branch is closer to one of its corners.
+function bindLegacy(geometry, tree) {
+  const { position, plant } = geometry.attributes;
+  const reference = treeGeometry(tree);
+  const { branch } = reference.attributes;
+  const same = branch.count === position.count &&
+    position.array.every((x, i) => Math.abs(x - reference.attributes.position.array[i]) < 0.0001);
+  if (same) {
+    geometry.setAttribute('branch', branch);
+    geometry.userData.shoots = reference.userData.shoots;
+  } else {
+    const ids = new Uint16Array(position.count), leaves = new Map(), p = v();
+    for (let i = 0; i < ids.length; i++) {
+      const leaf = plant.getY(i) > 0.5, key = plant.getZ(i);
+      if (!leaf && plant.getX(i) < 0.01) continue;
+      if (leaf && leaves.has(key)) {
+        ids[i] = leaves.get(key);
+        continue;
+      }
+      p.fromBufferAttribute(position, i);
+      let nearest = Infinity;
+      for (const limb of tree.limbs) {
+        for (const ring of limb.spine) {
+          const d = p.distanceToSquared(ring.p);
+          if (d < nearest) {
+            nearest = d;
+            ids[i] = ring.joint;
+          }
+        }
+      }
+      if (leaf) leaves.set(key, ids[i]);
+    }
+    geometry.setAttribute('branch', new T.Uint16BufferAttribute(ids, 1));
+    geometry.userData.shoots = [];
+  }
+  reference.dispose();
+}
+
+function bindArtist(geometry, source, tree) {
+  const ids = geometry.getAttribute('_branch');
+  const { shoots, structuralCount } = source.userData;
+  if (!ids || !shoots) return bindLegacy(geometry, tree);
+  const point = p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite);
+  if (structuralCount !== tree.rig.structuralCount || !Array.isArray(shoots) ||
+      shoots.length + structuralCount > 65535 ||
+      !shoots.every(([parent, a, b, radius, order], i) =>
+        Number.isInteger(parent) && parent >= 0 && parent < structuralCount + i &&
+        point(a) && point(b) && Number.isFinite(radius) && radius > 0 && (order === 3 || order === 4)) ||
+      ids.itemSize !== 1 || ids.count !== geometry.attributes.position.count)
+    throw Error('Invalid branch hierarchy or wrong skeleton for ' + tree.id);
+  // glTF may align each 16-bit index to a four-byte vertex stride.
+  const packed = new Uint16Array(ids.count);
+  for (let i = 0; i < ids.count; i++) {
+    const id = ids.getX(i);
+    if (!Number.isInteger(id) || id < 0 || id >= shoots.length + structuralCount)
+      throw Error('Invalid branch index for ' + tree.id);
+    packed[i] = id;
+  }
+  geometry.setAttribute('branch', new T.BufferAttribute(packed, 1));
+  geometry.deleteAttribute('_branch');
+  geometry.userData.shoots = shoots;
+}
+
+// An artist mesh has its origin at the root or at a snapped tree's cut.
 export async function artistMesh(url, tree) {
   const { scene } = await new GLTFLoader().loadAsync(url);
   const items = [];
@@ -687,6 +822,7 @@ export async function artistMesh(url, tree) {
   if (Math.abs(base) > 0.17 || Math.abs(bounds.max.y - tree.trunk.half.y * 2) > tree.height * 0.45)
     throw Error('Check root position and scale (metres)');
   geometry.translate(0, -tree.trunk.half.y, 0);
+  bindArtist(geometry, source, tree);
   if (!source.material.isMeshStandardMaterial) throw Error('Expected a lit glTF material');
   const material = source.material.clone();
   material.vertexColors = !!geometry.attributes.color;

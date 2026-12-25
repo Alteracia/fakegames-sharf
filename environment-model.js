@@ -70,6 +70,7 @@ export class Environment {
     });
     for (const x of [2.52, 5.23]) make('Post ' + x, x, 1.05, 2.4, 0.2, 2.1, 0.2, true);
     this.trees = plantTrees(make, randomStream);
+    this.shrubs = [];
     this.season = seasons[0];
     this.leafRandom = randomStream(863);
     this.leaves = [];
@@ -206,8 +207,8 @@ export class Environment {
     while (tree.leaves >= 1) {
       tree.leaves--;
       const r = this.leafRandom;
-      const tip = tree.limbs[Math.floor(r() * tree.limbs.length)].end;
-      const pos = tip.clone().applyQuaternion(trunk.rotation).add(trunk.center);
+      const limb = tree.limbs[Math.floor(r() * tree.limbs.length)];
+      const pos = tree.rig.transform(limb.tipJoint, limb.end, v()).applyQuaternion(trunk.rotation).add(trunk.center);
       this.particle(
         'leaf',
         pos,
@@ -332,6 +333,8 @@ export class Environment {
     this.physics.step(STEP, this.forces, this.surf.waves);
     this.grid.refresh();
     this.moving = false;
+    for (const tree of this.trees) tree.rig.step(this, STEP);
+    for (const shrub of this.shrubs) shrub.step(this, STEP);
     this.updateHanging();
     this.surf.advance(this, STEP);
     this.updateParticles();

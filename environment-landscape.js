@@ -1,24 +1,13 @@
 import * as T from 'three';
 import { randomStream } from './environment-model.js';
-import { groundHeight, rocks, shoreRock, SEA, N, HALF } from './environment-coast.js';
+import { groundHeight, rocks, shoreRock, N, HALF } from './environment-coast.js';
+import { path, groundShader } from './environment-ground.js';
 import { undergrowth } from './environment-undergrowth.js';
 import { createWater } from './environment-water.js';
 
-const { sin, cos, hypot } = Math;
-const { smoothstep } = T.MathUtils;
+const { sin, cos } = Math;
 const v = (x, y, z) => new T.Vector3(x, y, z);
 const color = (hex) => new T.Color(hex);
-function path(x, z) {
-  const trail = Math.abs(x - 1 - 0.85 * sin(z * 0.44));
-  const cross = Math.abs(z - 2.25 - 0.52 * sin(x * 0.82));
-  const camp = hypot(x * 0.72, z - 6.25) * 0.52;
-  const returnTrail = Math.abs(z + 3.9 - 0.38 * sin(x * 0.68));
-  return (
-    Math.min(trail, cross * 1.35, camp - 0.43, returnTrail * 1.65) +
-    0.17 * sin(x * 3.1 + z * 2.7) +
-    0.09 * sin(z * 8 - x * 7)
-  );
-}
 
 function sky(scene, sun) {
   scene.background = color(0xf6e6c6);
@@ -129,41 +118,23 @@ function sky(scene, sun) {
   };
 }
 
-export function landscape(scene, sun) {
-  const rng = randomStream(88),
+export async function landscape(scene, sun, shrubs) {
+  const terrain = groundShader();
+  const rng = randomStream(2226211831),
     obj = new T.Object3D();
   const { forest, tintSky } = sky(scene, sun);
   const geo = new T.PlaneGeometry(2 * HALF, 2 * HALF, N - 1, N - 1);
   geo.rotateX(-Math.PI / 2);
-  const pos = geo.attributes.position,
-    tints = [];
-  const low = color(0x34472d),
-    high = color(0x86874a),
-    sand = color(0xa5825e);
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i),
-      z = pos.getZ(i),
-      r = hypot(x, z);
-    pos.setY(i, groundHeight(x, z));
-    const s = 0.45 + 0.21 * cos(0.8 * x + 0.6 * z) + 0.15 * sin(0.92 * z) + rng(-0.06, 0.06);
-    const c = low
-      .clone()
-      .lerp(high, s)
-      .lerp(sand, (1 - smoothstep(path(x, z), 0.12, 1)) * (1 - smoothstep(r, 10, 14)));
-    c.lerp(color(0x536242), smoothstep(r, 11, 15) * 0.75);
-    c.lerp(sand, 1 - smoothstep(pos.getY(i), SEA + 0.52, SEA + 1.12));
-    tints.push(c.r, c.g, c.b);
-  }
-  geo.setAttribute('color', new T.Float32BufferAttribute(tints, 3));
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) pos.setY(i, groundHeight(pos.getX(i), pos.getZ(i)));
   geo.computeVertexNormals();
-  const ground = new T.Mesh(geo, new T.MeshStandardMaterial({ vertexColors: true, flatShading: true }));
+  const ground = new T.Mesh(geo, new T.MeshStandardMaterial({ metalness: 0 }));
   ground.receiveShadow = true;
   scene.add(ground);
   const water = createWater(scene, sun);
-  water.wet(ground.material);
 
   function batch(geometry, count, shadows = true) {
-    const inst = new T.InstancedMesh(geometry, new T.MeshStandardMaterial({ flatShading: true }), count);
+    const inst = new T.InstancedMesh(geometry, new T.MeshStandardMaterial({ flatShading: geometry === shoreRock }), count);
     if (geometry === shoreRock) water.wet(inst.material);
     inst.count = 0;
     inst.castShadow = shadows;
@@ -178,25 +149,34 @@ export function landscape(scene, sun) {
       inst.setColorAt(inst.count++, color(c));
     };
   }
-  const stone = batch(shoreRock, rocks.length + 130);
+  const stone = batch(shoreRock, rocks.length);
   for (const r of rocks) stone(r.x, r.y, r.z, r.w, r.h, r.d, r.color, r.angle);
+  const cobble = new T.IcosahedronGeometry(1, 1);
+  const vertices = cobble.attributes.position;
+  for (let i = 0; i < vertices.count; i++) {
+    const x = vertices.getX(i), y = vertices.getY(i), z = vertices.getZ(i);
+    const r = 1 + .11 * sin(4*x + 3*z) * cos(5*y - z);
+    vertices.setXYZ(i, r*x, r*y, r*z);
+  }
+  const pebble = batch(cobble, 130);
   for (let i = 0; i < 130; i++) {
     const x = rng(-9, 9),
       z = rng(-9, 9),
-      s = rng(0.023, 0.092);
-    if (path(x, z) < 0.7) stone(x, 0, z, s, s * 0.45, s * 0.8, 0xb19870, x);
+      s = rng(0.018, 0.065);
+    if (path(x, z) < 0.7) pebble(x, groundHeight(x,z) - s*.09, z, s, s*.46, s*.77, 0x978574, x);
   }
 
-  const plants = undergrowth(scene, path, forest);
+  const plants = undergrowth(scene, forest, shrubs);
+  water.wet(ground.material, await terrain);
   let lastModel, lastState;
   return {
-    grass(sim, low) {
-      const state = [sim.tick, sim.wind.speed, sim.wind.bearing, sim.season, low].join('/');
+    grass(sim, low, aerial) {
+      const state = [sim.tick, sim.wind.speed, sim.wind.bearing, sim.season, low, aerial].join('/');
       if (sim === lastModel && lastState === state) return;
       lastModel = sim;
       lastState = state;
       water(sim);
-      plants(sim, low);
+      plants(sim, low, aerial);
     },
     setSky(sky) {
       tintSky(sky);

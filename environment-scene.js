@@ -457,7 +457,7 @@ export async function createScene(model, models = {}) {
   Object.assign(sun.shadow.camera, { left: -25, right: 25, top: 25, bottom: -25, near: 0.1, far: 70 });
   sun.shadow.normalBias = 0.018;
   sun.shadow.bias = -0.00015;
-  const { grass, setSky } = landscape(scene, sun);
+  const { grass, setSky } = await landscape(scene, sun, model.shrubs);
   function setLighting(id) {
     const sky = skies[id];
     sun.position.fromArray(sky.direction).normalize().multiplyScalar(34);
@@ -585,9 +585,10 @@ export async function createScene(model, models = {}) {
     light.position.y = 0.87;
     light.intensity = sim.camp.burning ? 4 + 0.5 * sin(sim.time * 17) : 0;
     shoreLight.intensity = sim.brazier.burning ? 5 + 0.7 * sin(sim.time * 14) : 0;
-    for (const update of updates) update(sim, camera, low);
+    const aerial = camera.position.y > 9;
+    for (const update of updates) update(sim, camera, low || aerial);
     particles(sim);
-    grass(sim, low);
+    grass(sim, low, aerial);
     ribbons(sim);
     overlay(sim, debug, height);
   }

@@ -47,7 +47,8 @@ function grainTexture() {
   return texture;
 }
 
-function wetShore(material, uniforms) {
+function wetShore(material, uniforms, terrain) {
+  if (!terrain) material.defines.SHORE_ROCK = 1;
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
     shader.vertexShader =
@@ -73,6 +74,9 @@ function wetShore(material, uniforms) {
       shader.fragmentShader.replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
+      #ifdef SHORE_ROCK
+      // Only the rocks use the old stone grain. The ground provides
+      // its own surface detail before the same wetting pass.
       if(bankPos.y>sea+.22) {
         vec3 face = normalize(cross(dFdx(bankPos),dFdy(bankPos)));
         vec2 turf = bankPos.xz + bankPos.y*.38;
@@ -89,6 +93,7 @@ function wetShore(material, uniforms) {
           diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.73,.79,.84)*(.88+.21*lint),snow);
         }
       }
+      #endif
       if(bankPos.y<sea+1.08) {
         vec2 uvBank=bankPos.xz/(cell*count)+.5;
         vec4 wash=texture2D(surface,uvBank);
@@ -122,6 +127,7 @@ function wetShore(material, uniforms) {
         diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.76,.97,1.),residue*.91);
       }`
       );
+    terrain?.(shader);
   };
 }
 
@@ -533,6 +539,6 @@ export function createWater(scene, sun) {
     material.uniforms.skyLight.value.setHex(sky.fill);
   };
   material.uniforms.season = { value: 0 };
-  update.wet = (mat) => wetShore(mat, material.uniforms);
+  update.wet = (mat, terrain) => wetShore(mat, material.uniforms, terrain);
   return update;
 }

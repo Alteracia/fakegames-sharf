@@ -1,6 +1,7 @@
 import { Vector3, Quaternion, CatmullRomCurve3 } from 'three';
 import { bed, sample } from './environment-coast.js';
 import { obstacle, pose } from './environment-wind.js';
+import { BranchRig } from './environment-branches.js';
 
 // Heights measure the woody leader, not the last leaf. Keep IDs stable across
 // reset, camera selection, asset swaps, fire, and the transition to debris.
@@ -48,6 +49,7 @@ export function section(path, u) {
     p: a.p.clone().lerp(b.p, f), r: a.r + f * (b.r - a.r),
     flex: a.flex + f * (b.flex - a.flex),
     axis: b.p.clone().sub(a.p).normalize(),
+    joint: f === 0 ? a.joint : b.joint,
   };
 }
 
@@ -216,6 +218,7 @@ export function plantTrees(make, randomStream) {
     trunk.owner = crown.owner = t;
     if (stump) stump.stumpFor = t;
     skeleton(t, randomStream(seed));
+    t.rig = new BranchRig(t);
     t.crownOffset = section(t.leader, 0.88).p;
     crown.center.copy(t.crownOffset).add(trunk.center);
     crown.previous.copy(crown.center);
