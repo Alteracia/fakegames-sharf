@@ -1,36 +1,6 @@
 import * as T from 'three';
-import { randomStream } from './environment-model.js';
-
-const { sin, cos, hypot, floor } = Math;
-const { smoothstep, clamp, lerp } = T.MathUtils;
-
-// Shared with grass placement. Preserve the four routes through the demo.
-export function path(x, z) {
-  const trail = Math.abs(x - 1 - 0.85 * sin(z * 0.44));
-  const cross = Math.abs(z - 2.25 - 0.52 * sin(x * 0.82));
-  const camp = hypot(x * 0.72, z - 6.25) * 0.52;
-  const returnTrail = Math.abs(z + 3.9 - 0.38 * sin(x * 0.68));
-  return (
-    Math.min(trail, cross * 1.35, camp - 0.43, returnTrail * 1.65) +
-    0.17 * sin(x * 3.1 + z * 2.7) +
-    0.09 * sin(z * 8 - x * 7)
-  );
-}
-
-const random = randomStream(4745);
-const noise = Float32Array.from({ length: 256 * 256 }, () => random(-1, 1));
-function patch(x, z) {
-  const i = floor(x), j = floor(z);
-  const a = smoothstep(x - i, 0, 1), b = smoothstep(z - j, 0, 1);
-  const row = y => lerp(noise[(i & 255) + (y & 255) * 256], noise[((i + 1) & 255) + (y & 255) * 256], a);
-  return lerp(row(j), row(j + 1), b);
-}
-
-export function grassCover(x, z) {
-  const edge = 0.14 * patch(x * 2.4, z * 2.4) + 0.085 * patch(z * 7.1, x * 7.1);
-  const cover = clamp((path(x, z) + edge - 0.055) / 0.93, 0, 1);
-  return lerp(cover, 1, smoothstep(hypot(x, z), 10, 14));
-}
+import { grassCover, patch } from './environment-field.js';
+export { grassCover, path } from './environment-field.js';
 
 // Bake the large-scale coverage and tint once for the whole island. The
 // height maps decide which individual blades and grains cross this band.
@@ -63,7 +33,7 @@ async function surface(name) {
 }
 
 const sampling = `
-  uniform sampler2D groundField;
+  uniform sampler2D groundField, burnMap;
   uniform sampler2D turfColor, turfNormal, turfData, sandColor, sandNormal, sandData;
   struct Soil {
     vec3 base;
@@ -137,6 +107,11 @@ const surfaceFragment = `
   vec3 grassAlbedo = grassSoil.base * grassTint;
   vec3 sandAlbedo = sandSoil.base * vec3(1.10,1.18,1.30);
   diffuseColor.rgb = mix(sandAlbedo,grassAlbedo,turf) * (.78+.43*field.b);
+  vec2 scar = texture2D(burnMap, bankPos.xz / 40. + .5 + .006*(field.ag-.5)).rg;
+  float charred = turf * smoothstep(.015,.8, scar.r * (.65 + field.a));
+  vec3 ash = vec3(.018,.014,.013) * (.26 + field.a + grassSoil.arh.b);
+  diffuseColor.rgb = mix(diffuseColor.rgb, ash, charred);
+  totalEmissiveRadiance += vec3(1.7,.28,.018) * scar.g * (.25 + field.a * field.a) * cover;
   vec2 groundSlope = mix(sandSoil.slope*.92,grassSoil.slope*.85,turf);
   vec3 soilData = mix(sandSoil.arh,grassSoil.arh,turf);
   float soilAO = soilData.r * (.77 + .23*smoothstep(.0,.16,abs(balance)));
@@ -151,12 +126,12 @@ const surfaceFragment = `
   }
 `;
 
-export async function groundShader() {
+export async function groundShader(burnMap) {
   const materials = Promise.all([surface('leafy_grass'), surface('gravelly_sand')]);
   const field = groundField();
   const [[turfColor, turfNormal, turfData], [sandColor, sandNormal, sandData]] = await materials;
   return shader => {
-    const maps = { groundField: field, turfColor, turfNormal, turfData, sandColor, sandNormal, sandData };
+    const maps = { groundField: field, burnMap, turfColor, turfNormal, turfData, sandColor, sandNormal, sandData };
     for (const [key, value] of Object.entries(maps)) shader.uniforms[key] = { value };
     // Install before the tide pass so the shore can still wet the surface.
     shader.fragmentShader = sampling + shader.fragmentShader

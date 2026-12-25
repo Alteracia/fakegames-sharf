@@ -227,10 +227,12 @@ function updateCamera(dt) {
     if (part?.fuel)
       readout +=
         '\n' +
-        (part.burning ? 'Burning' : part.wetness > 0.08 ? 'Wet' : 'Dry') +
+        (!part.remaining ? 'Burned out' : part.burning ? 'Burning' : part.wetness > 0.08 ? 'Wet' : 'Dry') +
         '  ·  ' +
         Math.round(part.wetness * 100) +
         '% wet';
+    if (part?.fuel && Number.isFinite(part.duration) && part.remaining > 0 && part.remaining < 1)
+      readout += '  ·  ' + Math.ceil(part.remaining * 100) + '% fuel';
     if (focus === 'Gate')
       readout +=
         '\n' + (part.detached ? 'Detached' : Math.round((Math.abs(part.theta) * 180) / Math.PI) + '° open');
@@ -239,13 +241,12 @@ function updateCamera(dt) {
       readout += '\n' + tree.species + ' · ' + (tree.immersed > 0.4 ? 'floating' : tree.state);
     }
     const ignite = $('ignite');
-    const disabled = !!part && part.wetness >= 0.08;
+    const disabled = !!part && (!part.remaining || part.wetness >= 0.08);
     const hidden = !part?.owner || part.burning;
     if (ignite.hidden !== hidden) ignite.hidden = hidden;
-    if (ignite.disabled !== disabled) {
-      ignite.disabled = disabled;
-      ignite.textContent = disabled ? 'Wood is wet' : 'Ignite tree';
-    }
+    ignite.disabled = disabled;
+    const label = !part?.remaining ? 'Burned out' : disabled ? 'Wood is wet' : 'Ignite tree';
+    if (ignite.textContent !== label) ignite.textContent = label;
     if ($('measure').textContent !== readout) $('measure').textContent = readout;
   }
   camera.position.y = T.MathUtils.clamp(camera.position.y, 0.26, 58);
@@ -497,7 +498,7 @@ $('gust').onclick = () => {
 };
 $('ignite').onclick = () => {
   const fuel = sim.byId.get(focus);
-  if (!fuel?.owner || fuel.burning || fuel.wetness >= 0.08) return;
+  if (!fuel?.owner || !fuel.remaining || fuel.burning || fuel.wetness >= 0.08) return;
   fuel.fire += 1;
   setPlaying(true);
 };

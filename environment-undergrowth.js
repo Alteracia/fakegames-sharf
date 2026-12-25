@@ -174,13 +174,14 @@ function patch(scene, geo, sites, type, uniforms, sampleCell) {
       attribute vec2 breeze;
       uniform float seconds;
       varying vec3 details;
-      ${grass ? 'varying vec2 bladeUV;' : ''}
+      ${grass ? 'varying vec2 bladeUV; varying vec2 burn; uniform sampler2D burnMap;' : ''}
       ` + shader.vertexShader.replace('#include <begin_vertex>', `
       #include <begin_vertex>
       details = plant;
       vec3 root = instanceMatrix[3].xyz;
       ${grass ? `
       bladeUV = uv;
+      burn = texture2D(burnMap, root.xz / 40. + .5).rg;
       // Vary the fan of each clump, keeping both edges of a blade together.
       float shape = fract(dot(root.xz,vec2(.7621,.3891))*(1.3+plant.z));
       transformed.y *= .73 + .54*shape;
@@ -195,6 +196,7 @@ function patch(scene, geo, sites, type, uniforms, sampleCell) {
       float scale = length(instanceMatrix[0].xyz);
       transformed += world * mat3(instanceMatrix) * (bend * ${grass ? '0.29' : '0.022'} / scale);
       transformed.y *= 1.-.52*amount*amount*bend*bend;
+      ${grass ? 'transformed *= 1. - smoothstep(.04,.77,burn.x) * (.88 + .12*plant.z);' : ''}
       `);
   }
   group.customDepthMaterial.onBeforeCompile = vertex;
@@ -207,13 +209,15 @@ function patch(scene, geo, sites, type, uniforms, sampleCell) {
       if(season>1.5) diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.78,.85,.86),
         smoothstep(.47,1.08,details.x*1.24 + details.z*.38)*${grass ? '.53' : '.95'});
       `);
-    if (grass) shader.fragmentShader = 'varying vec2 bladeUV;\n' + shader.fragmentShader
+    if (grass) shader.fragmentShader = 'varying vec2 bladeUV, burn;\n' + shader.fragmentShader
       .replace('#include <roughnessmap_fragment>', `
         #include <roughnessmap_fragment>
         float u = bladeUV.x - .5;
         float rib = 1.-smoothstep(.015,.07+fwidth(u),abs(u));
         float fibre = sin(64.*u + details.z*8.)*(1.-smoothstep(.01,.08,fwidth(u)));
         diffuseColor.rgb *= .93 + .14*rib + .055*fibre;
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.021,.014,.009), smoothstep(.01,.48,burn.x));
+        totalEmissiveRadiance += vec3(1.6,.37,.025)*burn.y*(.35+bladeUV.y);
         roughnessFactor = .85 - .13*bladeUV.y + .05*fibre;
       `)
       .replace('#include <normal_fragment_maps>', `
@@ -241,7 +245,7 @@ function patch(scene, geo, sites, type, uniforms, sampleCell) {
 
 // A sparse layer of old leaves stays in place under the original crowns.
 // The windblown leaves are separate particles owned by the simulation.
-function leafLitter(scene, trees) {
+function leafLitter(scene, trees, burnMap) {
   const rng = randomStream(902), litter = new Sprigs(rng);
   for (const tree of trees) {
     if (tree.conifer) continue;
@@ -262,15 +266,17 @@ function leafLitter(scene, trees) {
   }
   const mat = new T.MeshStandardMaterial({ vertexColors: true, side: T.DoubleSide, roughness: 0.91 });
   mat.onBeforeCompile = shader => {
-    shader.vertexShader = 'varying vec2 leafUV;\n' + shader.vertexShader.replace(
-      '#include <begin_vertex>', '#include <begin_vertex>\nleafUV = uv;');
-    shader.fragmentShader = 'varying vec2 leafUV;\n' + shader.fragmentShader.replace(
+    shader.uniforms.burnMap = burnMap;
+    shader.vertexShader = 'varying vec2 leafUV, soilUV;\n' + shader.vertexShader.replace(
+      '#include <begin_vertex>', '#include <begin_vertex>\nleafUV = uv; soilUV = position.xz / 40. + .5;');
+    shader.fragmentShader = 'varying vec2 leafUV, soilUV; uniform sampler2D burnMap;\n' + shader.fragmentShader.replace(
       '#include <color_fragment>', `
       #include <color_fragment>
       float x = abs(leafUV.x-.5);
       float vein = 1.-smoothstep(.004,.035,x);
       float ribs = smoothstep(.83,1.,cos(38.*(leafUV.y-.55*x)));
       diffuseColor.rgb *= .90 + .42*vein + .15*ribs;
+      diffuseColor.rgb *= 1. - .94*smoothstep(.02,.55,texture2D(burnMap,soilUV).r);
       `);
   };
   const mesh = new T.Mesh(litter.finish(), mat);
@@ -279,9 +285,10 @@ function leafLitter(scene, trees) {
   return mesh;
 }
 
-export function undergrowth(scene, forest, shrubs) {
+export function undergrowth(scene, forest, shrubs, scars) {
   const rng = randomStream(569), cells = new Map(), grass = [], bushes = [], moss = [], lichen = [];
   const uniforms = { seconds: { value: 0 }, season: { value: 0 }, wind: { value: new T.Vector2() } };
+  uniforms.burnMap = { value: scars };
   function sampleCell(x, y, z) {
     const key = Math.floor(x * 1.65) + Math.floor(z * 1.65) * 100;
     if (!cells.has(key)) cells.set(key, { p: v(x, y + 0.18, z), flow: v() });
@@ -333,7 +340,7 @@ export function undergrowth(scene, forest, shrubs) {
   };
   let litter;
   return (sim, low, aerial) => {
-    litter ??= leafLitter(scene, sim.trees);
+    litter ??= leafLitter(scene, sim.trees, uniforms.burnMap);
     litter.visible = sim.season === 'Autumn';
     uniforms.seconds.value = sim.time;
     uniforms.season.value = seasons.indexOf(sim.season);

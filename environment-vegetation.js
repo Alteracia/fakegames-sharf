@@ -591,6 +591,8 @@ function treeMaterial(mesh, t, stump) {
   const uniforms = {
     season: { value: 0 },
     stemHeight: { value: stump ? t.cut / 2 : t.cut + t.trunk.half.y },
+    charAmount: { value: new T.Vector2() },
+    fireGlow: { value: new T.Vector2() },
     fallTint: { value: rgb(autumn[t.species] || summer[t.species]) },
     barkKind: { value: t.species === 'birch' ? 1 : t.species === 'aspen' ? 2 : t.conifer ? 3 : 0 },
     fallen: { value: 0 }, heights: { value: terrain }, gridWidth: { value: N * CELL },
@@ -636,6 +638,7 @@ function treeMaterial(mesh, t, stump) {
       varying vec3 pigment;
       varying float facingUp;
       uniform float season, barkKind;
+      uniform vec2 charAmount, fireGlow;
       float speck(vec2 p) {
         vec3 h = fract(vec3(p.xyx)*vec3(.1031,.103,.0973));
         h += dot(h,h.yzx+33.33);
@@ -689,9 +692,19 @@ function treeMaterial(mesh, t, stump) {
           diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.155,.146,.11),weathering*.31);
         }
         diffuseColor.rgb *= .83+.34*fleck;
+        if (fireGlow.x > 0.) {
+          float coals = (split*1.6 + groove*.6) * smoothstep(.34,.78,patina);
+          totalEmissiveRadiance += fireGlow.x * vec3(1.,.112,.004) * (.075 + coals*1.7);
+        }
       } else {
         diffuseColor.rgb *= pigment * (.84 + .32*fleck);
         diffuseColor.rgb *= 1. + .17*(1.-smoothstep(.0,.055,abs(paper.x-.5)));
+        totalEmissiveRadiance += fireGlow.y * vec3(.38,.048,.002)*twig.w;
+      }
+      float burn = twig.z < .5 ? charAmount.x : charAmount.y;
+      if (burn > 0.) {
+        float charMask = smoothstep(.01,.75,burn * (.6 + mottling(localWood*4.)));
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.016,.012,.01)*(.48+fleck), charMask);
       }
       if(season > 1.5){
         float snow = smoothstep(.33,.86,(gl_FrontFacing ? facingUp : -facingUp)+.24*fleck);
@@ -724,6 +737,8 @@ function treeMaterial(mesh, t, stump) {
       else geo.setDrawRange(geo.userData.closeStart, Infinity);
     }
     uniforms.season.value = seasons.indexOf(sim.season);
+    uniforms.charAmount.value.set(1 - (stump ? tree.stump : tree.trunk).remaining, 1 - tree.crown.remaining);
+    uniforms.fireGlow.value.set((stump ? tree.stump : tree.trunk).intensity, tree.crown.intensity);
     uniforms.fallen.value = !stump && tree.state !== 'standing' ? 1 : 0;
     if (!stump && (tree !== lastTree || sim.tick !== lastTick)) {
       tree.rig.writePalette(pose.image.data);

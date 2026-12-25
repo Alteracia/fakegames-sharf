@@ -2,6 +2,7 @@ import * as T from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { randomStream } from './environment-model.js';
 import { addTree, Sprigs } from './environment-vegetation.js';
+import { fireEffects } from './environment-flames.js';
 import { landscape } from './environment-landscape.js';
 
 const v = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z);
@@ -48,10 +49,29 @@ function bake(parent) {
     const arr = new Float32Array(geo.attributes.position.count * 3);
     for (let i = 0; i < arr.length; i += 3) item.material.color.toArray(arr, i);
     geo.setAttribute('color', new T.BufferAttribute(arr, 3));
+    const wood = new Float32Array(geo.attributes.position.count);
+    if (item.material !== materials.metal && item.material !== materials.brass) wood.fill(1);
+    geo.setAttribute('wood', new T.BufferAttribute(wood, 1));
     shapes.push(geo);
   }
   parent.clear();
   const surface = mat(0xffffff, { vertexColors: true });
+  surface.userData.burn = { value: 0 };
+  surface.onBeforeCompile = shader => {
+    shader.uniforms.burn = surface.userData.burn;
+    shader.vertexShader = 'attribute float wood; varying vec4 grainPos;\n' + shader.vertexShader.replace(
+      '#include <begin_vertex>', '#include <begin_vertex>\ngrainPos = vec4(position,wood);');
+    shader.fragmentShader = 'uniform float burn; varying vec4 grainPos;\n' + shader.fragmentShader.replace(
+      '#include <color_fragment>', `
+      #include <color_fragment>
+      if (burn > 0.) {
+        vec3 p = grainPos.xyz;
+        float grain = sin(p.y*48. + sin(p.z*31.+p.x*5.)) * sin((p.x+p.z)*23.-p.y*7.);
+        float scorch = smoothstep(.015,.68,burn*(1. + .35*grain - .27*p.y)) * grainPos.w;
+        diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.017,.013,.012)*(.95+.48*grain),scorch);
+      }
+      `);
+  };
   add(parent, mesh(mergeGeometries(shapes), surface));
   return surface;
 }
@@ -246,30 +266,12 @@ function makeChime(g) {
     });
   };
 }
-function makeFlame(parent) {
-  const g = group(parent);
-  for (let i = 0; i < 7; i++) {
-    const m = new T.MeshBasicMaterial({ color: i % 2 ? 0xff8a19 : 0xffda4c, toneMapped: false });
-    const tongue = add(
-      g,
-      mesh(new T.ConeGeometry(i ? 0.113 : 0.21, 1, 7).translate(0, 0.5, 0), m),
-      0.135 * cos(i * 2.4),
-      0,
-      0.135 * sin(i * 2.4)
-    );
-    tongue.castShadow = false;
-  }
-  g.visible = false;
-  return g;
-}
-
 function makeParticles(scene) {
   const batches = {};
   const leaf = new Sprigs(randomStream(731));
   leaf.leaf(v(-0.09, 0, 0), 0, 0.18, 0.02, new T.Color(0xffffff), 1, 1);
   for (const [type, size, shade] of [
     ['water', 0.042, 0x93edff],
-    ['fire', 0.096, 0xff8d1c],
     ['leaf', 0.1, 0xeda92d],
   ]) {
     const geometry = type === 'leaf' ? leaf.finish() : new T.IcosahedronGeometry(size, 0);
@@ -285,22 +287,15 @@ function makeParticles(scene) {
   return (sim) => {
     for (const batch of Object.values(batches)) batch.count = 0;
     for (const pool of [sim.particles, sim.leaves]) for (const p of pool) {
-      const batch = batches[p.type],
-        age = 1 - p.life / p.maxLife;
+      if (p.type === 'fire') continue;
+      const batch = batches[p.type];
       temp.position.copy(p.pos);
       temp.rotation.set(p.spin, 0.61 * p.spin, 0.62 * p.spin);
       temp.scale.setScalar(1);
-      if (p.type === 'fire') {
-        temp.scale.setScalar(1.55 - age * 1.25);
-        batch.setColorAt(batch.count, tint.setRGB(1, 1.35 - age, 1));
-      } else if (p.type === 'water') {
+      if (p.type === 'water') {
         temp.quaternion.setFromUnitVectors(up, temp.scale.copy(p.vel).normalize());
         temp.scale.set(0.74, 1 + p.vel.length() * 0.15, 0.74);
       } else batch.setColorAt(batch.count, tint.setHex(p.owner.owner.species === 'oak' ? 0xd46728 : 0xffbe38));
-      if (p.type === 'fire' && p.owner === sim.brazier) {
-        temp.quaternion.setFromUnitVectors(up, temp.scale.copy(p.vel).normalize());
-        temp.scale.set(0.24, 0.62, 0.24).multiplyScalar(1 - age);
-      }
       temp.updateMatrix();
       batch.setMatrixAt(batch.count++, temp.matrix);
     }
@@ -475,19 +470,7 @@ export async function createScene(model, models = {}) {
     parts = [],
     updates = [];
   const pickMaterial = new T.MeshBasicMaterial({ visible: false });
-  const light = add(scene, new T.PointLight(0xff8024, 3.8, 4, 1.4));
-  const shoreLight = add(scene, new T.PointLight(0xff7931, 3.8, 4.5, 1.5));
-  shoreLight.position.copy(model.brazier.center).y += 0.72;
-  const flare = document.createElement('canvas');
-  flare.width = flare.height = 96;
-  const ctx = flare.getContext('2d');
-  const gradient = ctx.createRadialGradient(48, 48, 1, 48, 48, 48);
-  gradient.addColorStop(0, 'rgba(255,172,38,.68)');
-  gradient.addColorStop(0.4, 'rgba(255,104,15,.3)');
-  gradient.addColorStop(1, 'rgba(255,61,3,0)');
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, 96, 96);
-  const texture = new T.CanvasTexture(flare);
+  const flames = fireEffects(scene);
   for (const b of model.solids) {
     const g = group(scene);
     const id = b.id;
@@ -538,13 +521,6 @@ export async function createScene(model, models = {}) {
     } else picks.push(g);
     parts.push({ id, g, surface });
   }
-  function ignite(part) {
-    part.flame = makeFlame(scene);
-    part.glow = add(scene, new T.Sprite(new T.SpriteMaterial({
-      map: texture, blending: T.AdditiveBlending, depthWrite: false, transparent: true,
-    })));
-    part.glow.scale.set(2.15, 2.35, 1);
-  }
   const chime = group(scene, ...model.chime.center.toArray());
   chime.userData.id = 'Chime';
   picks.push(chime);
@@ -554,8 +530,7 @@ export async function createScene(model, models = {}) {
   function draw(sim, debug, height, camera, low) {
     for (const part of parts) {
       const b = sim.byId.get(part.id);
-      if (b.burning && !part.flame) ignite(part);
-      const { g, surface, flame, glow } = part;
+      const { g, surface } = part;
       g.position.copy(b.center);
       g.quaternion.copy(b.rotation);
       surface.color
@@ -564,27 +539,10 @@ export async function createScene(model, models = {}) {
         .lerp(hot, Math.min(0.5, b.heat * 0.4));
       surface.roughness = 0.86 - 0.62 * b.wetness;
       surface.emissive.setHex(0x0e3344).multiplyScalar(b.wetness * 0.68);
-      if (!flame) continue;
-      flame.visible = glow.visible = b.burning;
-      if (!b.burning) continue;
-      const pos = sim.flamePoint(b);
-      if (!b.owner && b !== sim.camp && b !== sim.brazier) pos.y += b.height * 0.44;
-      flame.position.copy(pos);
-      const flow = sim.local(pos, b);
-      const dir = flow.multiplyScalar(0.06).add(up).normalize();
-      glow.position.copy(pos).addScaledVector(dir, 0.4);
-      glow.material.opacity = 0.86 + 0.13 * sin(sim.time * 18);
-      flame.quaternion.setFromUnitVectors(up, dir);
-      flame.scale.setScalar(b === sim.camp ? 1.32 : 1);
-      flame.children.forEach((tongue, i) => {
-        tongue.scale.y = (i ? 0.68 : 1) * (0.95 + 0.22 * sin(sim.time * 14 + i * 1.3));
-        tongue.rotation.z = 0.19 * sin(sim.time * 8 + i * 2.7);
-      });
+      if (surface.userData.burn) surface.userData.burn.value = b.fuel ? 1 - b.remaining : 0;
+      if (b === sim.cloth) surface.color.multiplyScalar(1 - .93*(1 - b.remaining));
     }
-    light.position.copy(sim.camp.center);
-    light.position.y = 0.87;
-    light.intensity = sim.camp.burning ? 4 + 0.5 * sin(sim.time * 17) : 0;
-    shoreLight.intensity = sim.brazier.burning ? 5 + 0.7 * sin(sim.time * 14) : 0;
+    flames(sim, camera, low);
     const aerial = camera.position.y > 9;
     for (const update of updates) update(sim, camera, low || aerial);
     particles(sim);

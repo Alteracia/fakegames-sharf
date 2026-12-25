@@ -4,6 +4,7 @@ import { groundHeight, rocks, shoreRock, N, HALF } from './environment-coast.js'
 import { path, groundShader } from './environment-ground.js';
 import { undergrowth } from './environment-undergrowth.js';
 import { createWater } from './environment-water.js';
+import { FIRE_SIZE } from './environment-fire.js';
 
 const { sin, cos } = Math;
 const v = (x, y, z) => new T.Vector3(x, y, z);
@@ -119,7 +120,9 @@ function sky(scene, sun) {
 }
 
 export async function landscape(scene, sun, shrubs) {
-  const terrain = groundShader();
+  const scars = new T.DataTexture(null, FIRE_SIZE, FIRE_SIZE, T.RGFormat);
+  scars.minFilter = scars.magFilter = T.LinearFilter;
+  const terrain = groundShader(scars);
   const rng = randomStream(2226211831),
     obj = new T.Object3D();
   const { forest, tintSky } = sky(scene, sun);
@@ -166,13 +169,18 @@ export async function landscape(scene, sun, shrubs) {
     if (path(x, z) < 0.7) pebble(x, groundHeight(x,z) - s*.09, z, s, s*.46, s*.77, 0x978574, x);
   }
 
-  const plants = undergrowth(scene, forest, shrubs);
+  const plants = undergrowth(scene, forest, shrubs, scars);
   water.wet(ground.material, await terrain);
-  let lastModel, lastState;
+  let lastModel, lastState, lastBurn;
   return {
     grass(sim, low, aerial) {
       const state = [sim.tick, sim.wind.speed, sim.wind.bearing, sim.season, low, aerial].join('/');
       if (sim === lastModel && lastState === state) return;
+      if (sim !== lastModel || sim.grassFire.version !== lastBurn) {
+        scars.image.data = sim.grassFire.map;
+        scars.needsUpdate = true;
+        lastBurn = sim.grassFire.version;
+      }
       lastModel = sim;
       lastState = state;
       water(sim);

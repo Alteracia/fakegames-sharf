@@ -20,6 +20,14 @@ Select **Shrubs** for a close view of the low brush. Turn the wind through 180°
 
 Select **Trail** to inspect the transition between grass and sand. Orbit or zoom in to see the fine gravel between tufts. Press **L** to compare the surface relief at different times of day.
 
+## Try the fire simulation
+
+1. **Compare two gusts.** Choose **Late summer**, **Calm** and **Oak**. Select **Ignite tree** and press **G**. The first gust fans the flames without toppling the oak. Watch the fuel reading and press **G** again below 8% to blow out the last flames.
+2. **Follow a grass fire.** Keep the wind calm, choose **Autumn**, press **R** and ignite the oak. Raise the wind to see the fire spread faster downwind. Hot embers can cross a bare path. Press **L** to inspect the sparks, glowing bark and heat shimmer against a darker background.
+3. **Check the burn scar.** Switch to **First snowfall** or **Late summer**. Grass fires go out immediately. Burning wood keeps its heat, and spent ground stays charred when you return to autumn. Only **Reset scene** or **R** restores consumed fuel.
+
+Water puts out flames and leaves unburned fuel available once it dries. The hearth and brazier have a steady supply of fuel and still respond to water. A burned-out object keeps its shape and collisions.
+
 ## Watch the surf
 
 1. Select **North Shore** and set the wind to 0° at 12 m/s. Watch the water split around the rocks, leaving dark wet bands as the foam recedes. The readout shows the brazier and the average wetness of the two posts.
@@ -53,6 +61,8 @@ Select **Trail** to inspect the transition between grass and sand. Orbit or zoom
 ## Model and limits
 
 - `environment-ground.js` combines two local PBR scans. Each patch samples three rotated and offset regions of a material, rotating the normals back into the ground frame. The path mask and the relative heights of the two scans determine where grass breaks through the sand. The same blend controls color, roughness, normals and ambient occlusion. Height affects the appearance of the surface only. See [CREDITS.md](CREDITS.md) for the map layout and sources.
+- `environment-fire.js` uses heat, wetness, remaining fuel and local wind to calculate flame strength. The grass simulation tracks touched half-metre patches using the same coverage field as the landscape. Flames heat nearby fuel and airborne fragments can ignite distant fuel. Bare paths, green grass and snow cannot sustain ground fire.
+- `environment-flames.js` bends layers of animated flame around each source. A separate pass distorts the scene behind rising hot air. Fine sparks use a separate budget from particles that carry heat. Changing graphics detail leaves ignition and spread unchanged.
 - Above 9 m the camera uses the simpler vegetation meshes. Grass still sways and receives shadows, but individual blades stop casting shadows at this distance.
 - `environment-wind.js` combines the steady wind and gust as vectors. A ray toward the wind source tests oriented boxes. A wall shelters roughly 1.25 times its height, with a short return to full speed. Flow bends near the sides and top. Low debris and small rocks provide no shelter, but still stop particles.
 - `environment-coast.js` stores the beach and the rock faces on a 20 cm grid. In `environment-surf.js`, incoming waves slow and steepen in shallower water. A steep face struck by a fast-rising wave throws a taller fan of spray. Airborne drops share the fountain’s wetting and cooling rules. Foam drifts with the wash until the water retreats, then fades on the exposed surface.
@@ -60,11 +70,11 @@ Select **Trail** to inspect the transition between grass and sand. Orbit or zoom
 - `environment-water-maps.js` generates seamless ripples, foam pools, fine bubbles and light patterns. The water refracts the visible scene and distorts a lower-resolution reflection taken at mean sea level. Depth controls how much of the seabed shows through.
 - `environment-surf.js` traces the waterline in both directions from each rock impact. Nearby contacts share one sheet. `environment-splash.js` connects the samples into a continuous mesh that curls over and develops irregular holes as it falls. The sheet approximates the bulk water. At the breaking edge, individual drops and mist enter the wind and contact simulation. Falling water adds foam to the backwash.
 - `environment-model.js` advances the scene at 60 fixed steps per second. It samples forces across the gate and tree crowns. Particles test their paths against the previous and current poses of obstacles. The first contact applies water or heat. Wet surfaces resist ignition and heat dries them. The chime uses coupled pendulums.
-- `environment-trees.js` defines each species’ taper and curvature, then grows the same branches used for rendering, wood collisions and future traversal. `environment-vegetation.js` shapes the root flare, branch collars, scars and individual leaf and needle sprays. Distant trees reuse the same leaf positions with simpler outlines. `environment-undergrowth.js` groups ground cover into instanced meshes. The plants sample the local wind, including shelter, and motion follows simulation time. Seasonal changes are visual. Loose leaves use their own particle budget.
+- `environment-trees.js` defines each species’ taper and curvature, then grows the same branches used for rendering, wood collisions and future traversal. `environment-vegetation.js` shapes the root flare, branch collars, scars and individual leaf and needle sprays. Distant trees reuse the same leaf positions with simpler outlines. `environment-undergrowth.js` groups ground cover into instanced meshes. The plants sample the local wind, including shelter, and motion follows simulation time. Only the autumn ground cover can ignite. Loose leaves use their own particle budget.
 - `environment-branches.js` steps damped angular springs at 60 Hz. Each bough samples local wind, including shelter. Its forks and shoots inherit that load and respond to their parent's acceleration. Each leaf or needle bundle moves rigidly with its twig. The renderer applies the resulting rotations and offsets to the surface, normals and shadows at both detail levels. A released tree stops taking branch wind loads and the springs settle toward their rest pose.
 - Shrubs use the same solver with faster springs. Each instance has its own wind samples and joint poses. The shrubs share one mesh and pose texture. Both detail levels use the same attachment points.
 - `environment-physics.js` uses Ammo/Bullet for loose panels, trunks and major branches. The branch springs affect appearance only. Nine points along a released tree sample the wave height and apply buoyancy and drag. The ground follows the coastal height grid. Soft branches compress in the vertex shader. The wind, overlay and contact tests follow the pieces. `environment-scene.js` and `environment-landscape.js` draw the scene. The camera, playback and synthesized chime sound live in `environment-app.js`.
-- This is a stylized demonstration. The model approximates deflection, collisions, material temperatures and structural loads. The background hills and distant trees are scenery. The fabric uses a flexible mesh and a simplified contact surface. There is no pressure solver or fuel depletion.
+- This is a stylized demonstration. The model approximates deflection, collisions, material temperatures and structural loads. The background hills and distant trees are scenery. The fabric uses a flexible mesh and a simplified contact surface. The model uses approximate burn durations and has no pressure solver.
 
 ## Future character traversal
 
@@ -94,6 +104,6 @@ The first `structuralCount` joints come from the corresponding demo tree. Each s
 
 ## Verification
 
-Run `npm run test:environment` for the environment tests, or `npm test` to include the inherited character checks. The environment scenarios compare wave heights, impacts, wetting, event order and body positions at 30, 60 and 120 display updates per second. Use the experiments above to review visuals, performance, controls and sound in the browser.
+Run `npm run test:environment` for the environment tests, or `npm test` to include the inherited character checks. The fire tests check gust strength, shelter, wetting, fuel use, seasonal changes and burning grass. The environment scenarios compare wave heights, impacts, wetting, event order and body positions at 30, 60 and 120 display updates per second. Use the experiments above to review visuals, performance, controls and sound in the browser.
 
 The rendering target is 60 FPS at 1920 × 1080 on modern desktops and laptops. The renderer reduces fine foliage after sustained slow frames. Simulation fidelity stays fixed. In a headless Chrome check on a GeForce RTX 4070 SUPER at 1920 × 1080, the median frame interval was 16.7 ms and the 95th percentile was 16.8 ms in the grove, at the shore, in the meadow and during an autumn oak ignition and gust. These are short, display-paced browser samples on one desktop. Laptop performance remains unverified.

@@ -4,38 +4,14 @@ import { plantTrees, woodSurface, seasons } from './environment-trees.js';
 import { DebrisWorld } from './environment-physics.js';
 import { Surf } from './environment-surf.js';
 import { groundHeight, bed, sample } from './environment-coast.js';
+import { randomStream } from './environment-field.js';
+import { thermal, exchange, GrassFire } from './environment-fire.js';
+export { randomStream, thermal, exchange };
 
 const v = (x = 0, y = 0, z = 0) => new Vector3(x, y, z);
 const up = v(0, 1, 0);
 const { clamp } = MathUtils;
 export const STEP = 1 / 60;
-
-export function randomStream(seed) {
-  return (a = 0, b = 1) => {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    return a + ((b - a) * seed) / 4294967296;
-  };
-}
-
-export function thermal(fuel = false, burning = false) {
-  return { fuel, burning, wetness: 0, heat: burning ? 1 : 0, water: 0, fire: 0 };
-}
-
-// Heat and moisture are normalized. Accumulate contacts first, then resolve
-// cooling and evaporation once per tick, independent of particle ordering.
-export function exchange(s, dt) {
-  const was = s.burning;
-  const water = s.water;
-  s.wetness = Math.min(1, s.wetness + water);
-  s.heat = clamp(s.heat + s.fire - water * 1.7 + (s.burning ? 0.45 : -0.085) * dt, 0, 1.35);
-  const evaporated = Math.min(s.wetness, (0.018 + s.heat * 0.43 + s.fire * 3) * dt);
-  s.wetness -= evaporated;
-  s.heat = Math.max(0, s.heat - evaporated * 0.55);
-  if (s.burning && (s.wetness > 0.4 || s.heat < 0.38)) s.burning = false;
-  if (s.fuel && !s.burning && s.heat >= 0.8 && s.wetness < 0.08) s.burning = true;
-  s.fire = s.water = 0;
-  return was === s.burning ? null : s.burning ? 'ignited' : 'extinguished';
-}
 
 function remember(box) {
   box.previous.copy(box.center);
@@ -49,6 +25,8 @@ export class Environment {
     this.time = 0;
     this.tick = 0;
     this.random = randomStream(339);
+    this.sparkRandom = randomStream(7821);
+    this.sparks = [];
     this.particles = [];
     this.events = [];
     this.solids = [];
@@ -70,6 +48,11 @@ export class Environment {
     });
     for (const x of [2.52, 5.23]) make('Post ' + x, x, 1.05, 2.4, 0.2, 2.1, 0.2, true);
     this.trees = plantTrees(make, randomStream);
+    for (const tree of this.trees) {
+      tree.trunk.duration = 46 + tree.height * 3;
+      tree.crown.duration = 18;
+    }
+    this.grassFire = new GrassFire();
     this.shrubs = [];
     this.season = seasons[0];
     this.leafRandom = randomStream(863);
@@ -88,7 +71,7 @@ export class Environment {
       tubes: Array.from({ length: 5 }, () => ({ x: 0, z: 0, vx: 0, vz: 0, lastStrike: -5 })),
     };
     this.camp = make('Hearth', -1.95, 0.16, 5.5, 1.1, 0.32, 1.1, true);
-    Object.assign(this.camp, thermal(true, true));
+    Object.assign(this.camp, thermal(true, true, Infinity));
     this.crates = [
       make('East crate', -0.25, 0.53, 5.5, 0.9, 1.06, 0.9, true),
       make('West crate', 1, 0.53, 5.5, 0.9, 1.06, 0.9, true),
@@ -97,7 +80,7 @@ export class Environment {
     this.jet = v(0.4, 1.02, 7.85);
     const shoreProp = (name, x, z, w, h) => make(name, x, groundHeight(x, z) + h / 2, z, w, h, w, true);
     this.brazier = shoreProp('Brazier', -5.86, 16.9, 0.86, 0.81);
-    Object.assign(this.brazier, thermal(true, true));
+    Object.assign(this.brazier, thermal(true, true, Infinity));
     this.posts = [
       shoreProp('Pier post', -7.57, 17.1, 0.29, 1.21),
       shoreProp('Mooring', -4.55, 19.22, 0.31, 0.94),
@@ -109,7 +92,9 @@ export class Environment {
   setSeason(season) {
     if (!seasons.includes(season)) throw new RangeError('Unknown season: ' + season);
     this.season = season;
+    this.grassFire.setAutumn(season === 'Autumn');
     if (season !== 'Autumn') {
+      this.particles = this.particles.filter(p => !p.fromGrass);
       this.leaves.length = 0;
       for (const tree of this.trees) tree.leaves = 0;
     }
@@ -127,10 +112,12 @@ export class Environment {
   emit(type, box, details = {}) {
     this.events.push({ tick: this.tick, type, id: box.id, ...details });
   }
-  particle(type, pos, vel, life, owner = null) {
+  particle(type, pos, vel, life, owner = null, fromGrass = false) {
     const leaf = type === 'leaf';
     const pool = leaf ? this.leaves : this.particles;
-    if (pool.length >= (leaf ? 420 : 650)) return;
+    // Leave room for the fountain even during a large autumn fire.
+    if (pool.length >= (leaf ? 420 : type === 'fire' ? 500 : 650)) return;
+    const spin = (leaf ? this.leafRandom : this.random)(0, 6.28);
     pool.push({
       type,
       pos,
@@ -139,7 +126,10 @@ export class Environment {
       life,
       maxLife: life,
       owner,
-      spin: (leaf ? this.leafRandom : this.random)(0, 6.28),
+      power: type === 'fire' ? owner?.intensity ?? 1 : 0,
+      fromGrass,
+      ember: type === 'fire' && (fromGrass || spin < 1.1),
+      spin,
     });
   }
   updateGate() {
@@ -265,11 +255,27 @@ export class Environment {
           const pos = this.flamePoint(box).add(v(r(-0.18, 0.18), r(0, 0.15), r(-0.18, 0.18)));
           this.particle('fire', pos, v(r(-0.4, 0.4), r(0.35, 1.25), r(-0.4, 0.4)), r(0.52, 1.04), box);
         }
+    // Occasional lofted grass embers can cross a gap. Stagger launches
+    // across the front and preserve capacity for larger fires and water.
+    for (const cell of this.grassFire.burning) {
+      if (this.particles.length >= 360) break;
+      if (cell.intensity < 1.2 || (this.tick + cell.index * 137) % 211) continue;
+      this.particle('fire', cell.center.clone(), v(0, r(0.6, 1.2), 0), 0.7, cell, true);
+    }
     this.moveParticles(this.particles);
     this.moveParticles(this.leaves);
+    this.grassFire.step(this, STEP);
+    // At a fracture seam heat conducts both ways until the trunk snaps.
+    for (const { stump, trunk, state } of this.trees) {
+      if (!stump || state !== 'standing') continue;
+      stump.fire += trunk.intensity * STEP * 0.6;
+      trunk.fire += stump.intensity * STEP * 0.6;
+    }
     for (const box of this.solids) {
       const before = box.wetness;
-      const change = exchange(box, STEP);
+      const speed = box.fuel && (box.burning || box.heat + box.fire >= 0.8)
+        ? this.local(this.flamePoint(box), box.owner || box).length() : 0;
+      const change = exchange(box, STEP, speed);
       if (change) this.emit(change, box);
       if (before < 0.24 && box.wetness >= 0.24) this.emit('wet', box);
     }
@@ -295,11 +301,12 @@ export class Environment {
       const drag = leaf ? 0.62 : water ? 0.39 : 0.49;
       vel.x += (flow.x * drag - vel.x) * STEP * follow;
       vel.z += (flow.z * drag - vel.z) * STEP * follow;
-      vel.y +=
-        (flow.y * drag * follow + (water ? -9.81 : leaf ? -1.5 - vel.y * 1.35 : 1.35 - vel.y * 0.9)) * STEP;
+      // Some hot fragments fall out of the plume and can land downwind.
+      vel.y += (flow.y * drag * follow +
+        (water ? -9.81 : leaf ? -1.5 - vel.y * 1.35 : p.ember ? -5.8 : 1.35 - vel.y * 0.9)) * STEP;
       pos.addScaledVector(vel, STEP);
       p.life -= STEP;
-      p.spin += STEP * (leaf ? 6 : 3);
+      if (leaf) p.spin += STEP * 6;
       // A detached leaf can emerge from a permeable canopy, but must
       // still collide with surfaces on the far side.
       const contact = firstContact(p.prev, pos, this.grid.along(p.prev, pos), owner);
@@ -307,7 +314,7 @@ export class Environment {
         const { hit, time } = contact;
         pos.lerpVectors(p.prev, pos, time);
         if (water) hit.water += 0.075;
-        if (type === 'fire') hit.fire += 0.076;
+        if (type === 'fire') hit.fire += 0.076 * p.power;
         if (leaf && pos.y < hit.center.y + hit.height / 2 - 0.02) {
           // A leaf that hits a wall loses its forward speed and slides down.
           pos.addScaledVector(vel.normalize(), -0.025);
@@ -319,7 +326,38 @@ export class Environment {
         pos.x * pos.x + pos.z * pos.z < 196
           ? 0.012
           : Math.max(sample(bed, pos.x, pos.z), this.surf.waves.at(pos.x, pos.z));
+      if (!contact && pos.y < floor && !leaf && !(owner === this.camp && pos.distanceToSquared(owner.center) < .6)) {
+        this.grassFire.contact(pos.x, pos.z, p.power * 0.62, water ? 0.15 : 0);
+      }
       if (p.life <= 0 || pos.y < floor || pos.length() > 34) pool.splice(i, 1);
+    }
+  }
+  // Fine sparks cool in flight. These tracers have their own budget and
+  // random stream so they never consume water or ignition contacts.
+  updateSparks() {
+    const rng = this.sparkRandom, flow = v();
+    for (const box of this.solids) {
+      if (!box.burning || this.sparks.length >= 720 || rng() > STEP * 24 * box.intensity) continue;
+      const pos = this.flamePoint(box);
+      if (box.owner) pos.addScaledVector(box.axes[1], rng(-.74,.94));
+      else if (box !== this.camp && box !== this.brazier) pos.y += box.height * .45;
+      pos.add(v(rng(-.26,.26),rng(.08,.38),rng(-.26,.26)));
+      const vel = v(rng(-1.3,1.3),rng(1.7,4.6),rng(-1.3,1.3));
+      const life = rng(.42,1.26);
+      this.sparks.push({ pos, vel, life, maxLife: life, owner: box, size: rng(.016,.047) });
+    }
+    const next = v();
+    for (let i = this.sparks.length - 1; i >= 0; i--) {
+      const p = this.sparks[i], { pos, vel, owner } = p;
+      this.local(pos, owner.owner || owner, flow);
+      vel.x += (flow.x*.39 - vel.x) * STEP*2.7;
+      vel.z += (flow.z*.39 - vel.z) * STEP*2.7;
+      vel.y += (flow.y*.26 - 2.8) * STEP;
+      next.copy(pos).addScaledVector(vel, STEP);
+      p.life -= STEP;
+      if (p.life <= 0 || next.y < groundHeight(next.x,next.z) ||
+          firstContact(pos,next,this.grid.along(pos,next),owner)) this.sparks.splice(i,1);
+      else pos.copy(next);
     }
   }
   step() {
@@ -338,6 +376,7 @@ export class Environment {
     this.updateHanging();
     this.surf.advance(this, STEP);
     this.updateParticles();
+    this.updateSparks();
     return this.events;
   }
   dispose() {

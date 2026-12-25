@@ -518,7 +518,7 @@ export function createWater(scene, sun) {
   const update = (sim) => {
     const { waves, foam, wet } = sim.surf;
     const pit = sim.brazier.center;
-    material.uniforms.fire.value.set(pit.x, pit.y + 0.72, pit.z, sim.brazier.burning ? 1 : 0);
+    material.uniforms.fire.value.set(pit.x, pit.y + 0.72, pit.z, sim.brazier.intensity);
     material.uniforms.clock.value = sim.time;
     material.uniforms.season.value = sim.season === 'Late summer' ? 0 : sim.season === 'Autumn' ? 1 : 2;
     material.uniforms.wind.value.set(waves.breeze.x, waves.breeze.z);

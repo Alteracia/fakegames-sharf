@@ -580,6 +580,7 @@ export class Surf {
           y = prev.y + (pos.y - prev.y) * t;
         const bottom = sample(bed, x, z), water = waves.at(x, z);
         if (y <= max(bottom, water)) {
+          if (bottom > water) sim.grassFire?.contact(x, z, 0, fine ? 0.018 : 0.075);
           if (d.fromLip && water >= bottom && vel.y < 0)
             this.aerate(x, z, 0.14 + d.size * 1.5, 0.76);
           landed = true;
