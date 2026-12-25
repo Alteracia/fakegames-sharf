@@ -177,6 +177,33 @@ dialog,
 #lighting {
   white-space: nowrap;
 }
+#focus {
+  width: 98px;
+}
+.seasons:hover {
+  background: #34504a;
+}
+@media (max-width: 840px) {
+  #lightName, .seasons span:first-child {
+    display: none;
+  }
+  .camera-menu {
+    padding: 0 9px;
+    gap: 4px;
+  }
+}
+@media (max-width: 420px) {
+  .camera {
+    gap: 4px;
+  }
+  .camera-menu:first-child span:first-child, .camera-menu span:last-child {
+    display: none;
+  }
+  #focus, #season {
+    width: 83px;
+    font-size: 12px;
+  }
+}
 @media (max-width: 370px) {
   #lightName {
     display: none;
@@ -208,9 +235,26 @@ option {
   font-size: 12px;
   border-radius: 10px;
   line-height: 1.7;
-  white-space: pre-line;
   width: max-content;
   max-width: 225px;
+}
+#measure {
+  white-space: pre-line;
+}
+#ignite {
+  display: block;
+  margin-top: 6px;
+  padding: 5px 10px;
+  color: #382412;
+  background: var(--gold);
+  border-radius: 12px;
+  font-weight: 650;
+}
+#ignite:disabled {
+  opacity: 0.62;
+}
+#ignite[hidden] {
+  display: none;
 }
 .wind-panel {
   position: absolute;

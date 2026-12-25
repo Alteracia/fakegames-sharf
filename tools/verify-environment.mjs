@@ -189,14 +189,14 @@ function exercise(hz) {
     }
     assert.ok(notes.size >= 2, 'multiple real clapper contacts');
     assert.ok(sim.gate.detached && sim.gate.center.distanceTo(v(3.875, 1, 2.4)) > 1.5);
-    assert.deepEqual(
-      sim.trees.map((t) => t.state),
-      ['snapped', 'uprooted']
-    );
-    assert.ok(
-      sim.trees.every((t) => t.crown.center.y > 0.7 && t.crown.center.y < 2.6),
-      'fallen crowns supported by ground'
-    );
+    assert.equal(sim.byId.get('Old tree').owner.state, 'snapped');
+    assert.equal(sim.byId.get('Oak').owner.state, 'uprooted');
+    for (const id of ['Old tree', 'Oak']) {
+      const tree = sim.byId.get(id).owner;
+      const clearance = Math.min(...tree.wood.map(p => p.center.y - p.height * 0.5 -
+        atBed(bed, p.center.x, p.center.z)));
+      assert.ok(Math.abs(clearance) < 0.045, id + ' is supported by solid wood');
+    }
     assert.ok(sim.particles.length < 650);
     return trace;
   } finally {
@@ -220,7 +220,7 @@ fresh.particle('water', leafStart.clone(), v(0, 0, -8), 3);
 fresh.particle('fire', leafStart.clone(), v(0, 0, -8), 3);
 fresh.step();
 assert.ok(highWall.wetness > 0 && !highWall.burning);
-const fallen = fresh.particles.find((p) => p.type === 'leaf');
+const fallen = fresh.leaves.find((p) => p.type === 'leaf');
 assert.ok(fallen.falling && fallen.pos.z > 0.54, 'leaf stops at the near surface');
 fresh.step();
 assert.ok(fallen.pos.y < leafStart.y && fallen.pos.z > 0.54, 'leaf falls on the near side');

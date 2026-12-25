@@ -567,7 +567,7 @@ export class Surf {
       vel.y -= dt * 9.81;
       pos.addScaledVector(vel, dt);
       d.age += dt;
-      const contact = firstContact(prev, pos, sim.solids, null);
+      const contact = firstContact(prev, pos, sim.grid?.along(prev, pos) ?? sim.solids, null);
       if (contact) pos.lerpVectors(prev, pos, contact.time);
       // Check the path up to the nearest solid. In a strong gust a drop
       // can cross more than a grid cell on the way to that object.

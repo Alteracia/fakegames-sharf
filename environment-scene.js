@@ -1,6 +1,7 @@
 import * as T from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { randomStream } from './environment-model.js';
+import { addTree, Sprigs } from './environment-vegetation.js';
 import { landscape } from './environment-landscape.js';
 
 const v = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z);
@@ -77,52 +78,6 @@ function makeWall(g, b, rng) {
   for (let i = 0; i < Math.round(w); i++) {
     const step = w / Math.round(w);
     add(g, box(step - 0.008, 0.095, 0.395, cap), -w / 2 + step * (i + 0.5), h / 2 - 0.022, 0);
-  }
-}
-function makeCrown(g, old, rng) {
-  const palette = (
-    old
-      ? [0x9b4726, 0xcd6025, 0xe38727, 0xf6ac37, 0xf7c656]
-      : [0x336848, 0x4e863e, 0x82a338, 0xabc640, 0xd7d953]
-  ).map((c) => mat(c));
-  for (let n = 0; n < 24; n++) {
-    const angle = n * 2.39,
-      y = rng(-0.52, 0.83),
-      r = (1 - Math.max(0, y) * 0.62) * rng(0.39, 1.08);
-    const part = add(
-      g,
-      sphere(rng(0.61, 1.1), palette[Math.max(0, Math.min(4, Math.floor(1.7 + y * 2.6 + rng(-1, 1))))], 0),
-      r * sin(angle),
-      y,
-      r * cos(angle)
-    );
-    part.scale.set(1, rng(0.64, 0.97), 1);
-    part.rotation.set(rng(), rng(), rng());
-  }
-}
-function makeTrunk(g, b, old) {
-  const h = b.height;
-  add(g, cylinder(0.137, 0.25, h, materials.bark, 9));
-  for (let i = 0; i < 6; i++) {
-    const a = 2.4 * i;
-    const branch = add(
-      g,
-      cylinder(0.06, 0.13, 1.94, materials.bark, 7),
-      0.53 * cos(a),
-      h / 2 - 0.92 + 0.26 * sin(a),
-      0.53 * sin(a)
-    );
-    branch.quaternion.setFromUnitVectors(up, v(0.73 * cos(a), 0.9, 0.73 * sin(a)).normalize());
-    if (!old) {
-      const root = add(
-        g,
-        cylinder(0.065, 0.14, 0.7, materials.bark, 6),
-        0.21 * cos(a),
-        0.17 - h / 2,
-        0.21 * sin(a)
-      );
-      root.quaternion.setFromUnitVectors(up, v(-cos(a), 1, -sin(a)).normalize());
-    }
   }
 }
 function makeGate(g) {
@@ -310,12 +265,14 @@ function makeFlame(parent) {
 
 function makeParticles(scene) {
   const batches = {};
+  const leaf = new Sprigs(randomStream(731));
+  leaf.leaf(v(-0.09, 0, 0), 0, 0.18, 0.02, new T.Color(0xffffff), 1, 1);
   for (const [type, size, shade] of [
     ['water', 0.042, 0x93edff],
     ['fire', 0.096, 0xff8d1c],
     ['leaf', 0.1, 0xeda92d],
   ]) {
-    const geometry = type === 'leaf' ? new T.PlaneGeometry(0.225, 0.109) : new T.IcosahedronGeometry(size, 0);
+    const geometry = type === 'leaf' ? leaf.finish() : new T.IcosahedronGeometry(size, 0);
     const material = new T.MeshBasicMaterial({ color: shade, side: T.DoubleSide, toneMapped: false });
     if (type === 'water') material.color.setHex(0xb8f7ff);
     const batch = add(scene, new T.InstancedMesh(geometry, material, 650));
@@ -327,7 +284,7 @@ function makeParticles(scene) {
     tint = new T.Color();
   return (sim) => {
     for (const batch of Object.values(batches)) batch.count = 0;
-    for (const p of sim.particles) {
+    for (const pool of [sim.particles, sim.leaves]) for (const p of pool) {
       const batch = batches[p.type],
         age = 1 - p.life / p.maxLife;
       temp.position.copy(p.pos);
@@ -339,7 +296,7 @@ function makeParticles(scene) {
       } else if (p.type === 'water') {
         temp.quaternion.setFromUnitVectors(up, temp.scale.copy(p.vel).normalize());
         temp.scale.set(0.74, 1 + p.vel.length() * 0.15, 0.74);
-      } else batch.setColorAt(batch.count, tint.setHex(p.owner.id.startsWith('Oak') ? 0x9fe5a9 : 0xffecb2));
+      } else batch.setColorAt(batch.count, tint.setHex(p.owner.owner.species === 'oak' ? 0xd46728 : 0xffbe38));
       if (p.type === 'fire' && p.owner === sim.brazier) {
         temp.quaternion.setFromUnitVectors(up, temp.scale.copy(p.vel).normalize());
         temp.scale.set(0.24, 0.62, 0.24).multiplyScalar(1 - age);
@@ -488,7 +445,7 @@ const skies = {
   },
 };
 
-export function createScene(model) {
+export async function createScene(model, models = {}) {
   const scene = new T.Scene(),
     rng = randomStream(172);
   const fill = new T.HemisphereLight(0xf3fcff, 0x839871, 1.3);
@@ -517,6 +474,7 @@ export function createScene(model) {
   const picks = [],
     parts = [],
     updates = [];
+  const pickMaterial = new T.MeshBasicMaterial({ visible: false });
   const light = add(scene, new T.PointLight(0xff8024, 3.8, 4, 1.4));
   const shoreLight = add(scene, new T.PointLight(0xff7931, 3.8, 4.5, 1.5));
   shoreLight.position.copy(model.brazier.center).y += 0.72;
@@ -535,10 +493,9 @@ export function createScene(model) {
     const id = b.id;
     let surface;
     if (id.endsWith('wall')) makeWall(g, b, rng);
-    else if (id === 'Old tree' || id === 'Oak') makeTrunk(g, b, id === 'Old tree');
-    else if (id.endsWith('canopy')) makeCrown(g, id.startsWith('Old'), rng);
+    else if (b.soft) surface = mat(0xffffff);
+    else if (b.owner || b.stumpFor) surface = await addTree(g, b, updates, models[id]);
     else if (id === 'Gate') makeGate(g);
-    else if (id === 'Stump') add(g, cylinder(0.246, 0.32, b.height, materials.bark));
     else if (id === 'Fountain') {
       makeFountain(g);
       add(scene, cylinder(0.895, 0.895, 0.04, materials.water, 32), b.center.x, 0.34, b.center.z);
@@ -564,32 +521,41 @@ export function createScene(model) {
         add(g, cylinder(0.03, 0.175, 0.184, materials.brass, 4), 0, b.height / 2, 0).rotation.y = PI / 4;
     }
     surface ??= bake(g);
-    g.userData.id = id;
-    picks.push(g);
-    parts.push({ id, g, surface, flame: b.fuel ? makeFlame(scene) : null });
+    g.userData.id = b.stumpFor?.id ?? id;
+    if (b.owner) {
+      // Reuse the curved trunk and fork proxies even when a gust puts
+      // them on their side. The same geometry works at either tree LOD.
+      for (const piece of b.soft ? [b] : b.owner.wood) {
+        const { half, offset, orientation } = piece;
+        const proxy = box(2 * half.x, 2 * half.y, 2 * half.z, pickMaterial);
+        proxy.castShadow = proxy.receiveShadow = false;
+        proxy.userData.id = b.owner.id;
+        add(g, proxy);
+        if (offset) proxy.position.copy(offset);
+        if (orientation) proxy.quaternion.copy(orientation);
+        picks.push(proxy);
+      }
+    } else picks.push(g);
+    parts.push({ id, g, surface });
   }
-  for (const part of parts)
-    if (part.flame) {
-      const glow = new T.Sprite(
-        new T.SpriteMaterial({
-          map: texture,
-          blending: T.AdditiveBlending,
-          depthWrite: false,
-          transparent: true,
-        })
-      );
-      part.glow = add(scene, glow);
-      glow.scale.set(2.15, 2.35, 1);
-    }
+  function ignite(part) {
+    part.flame = makeFlame(scene);
+    part.glow = add(scene, new T.Sprite(new T.SpriteMaterial({
+      map: texture, blending: T.AdditiveBlending, depthWrite: false, transparent: true,
+    })));
+    part.glow.scale.set(2.15, 2.35, 1);
+  }
   const chime = group(scene, ...model.chime.center.toArray());
   chime.userData.id = 'Chime';
   picks.push(chime);
   updates.push(makeChime(chime));
   const wet = new T.Color(0x779bb3),
     hot = new T.Color(0xfa6332);
-  function draw(sim, debug, height) {
-    for (const { id, g, surface, flame, glow } of parts) {
-      const b = sim.byId.get(id);
+  function draw(sim, debug, height, camera, low) {
+    for (const part of parts) {
+      const b = sim.byId.get(part.id);
+      if (b.burning && !part.flame) ignite(part);
+      const { g, surface, flame, glow } = part;
       g.position.copy(b.center);
       g.quaternion.copy(b.rotation);
       surface.color
@@ -602,7 +568,7 @@ export function createScene(model) {
       flame.visible = glow.visible = b.burning;
       if (!b.burning) continue;
       const pos = sim.flamePoint(b);
-      if (b !== sim.camp && b !== sim.brazier) pos.y += b.height * 0.44;
+      if (!b.owner && b !== sim.camp && b !== sim.brazier) pos.y += b.height * 0.44;
       flame.position.copy(pos);
       const flow = sim.local(pos, b);
       const dir = flow.multiplyScalar(0.06).add(up).normalize();
@@ -619,9 +585,9 @@ export function createScene(model) {
     light.position.y = 0.87;
     light.intensity = sim.camp.burning ? 4 + 0.5 * sin(sim.time * 17) : 0;
     shoreLight.intensity = sim.brazier.burning ? 5 + 0.7 * sin(sim.time * 14) : 0;
-    for (const update of updates) update(sim);
+    for (const update of updates) update(sim, camera, low);
     particles(sim);
-    grass(sim);
+    grass(sim, low);
     ribbons(sim);
     overlay(sim, debug, height);
   }

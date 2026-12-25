@@ -21,6 +21,7 @@ const icons = {
   dusk: 'M2 17h20M6 21h12M6 14a6 6 0 0 1 12 0M12 2v3M3 6l2 2M19 8l2-2',
   moon: 'M20.5 14A9 9 0 0 1 10 3.5a9.1 9.1 0 1 0 10.5 10.5ZM18 3v6m-3-3h6',
   wind: 'M2 8H13C21 8 14 -1 11 4 M5 12H20C25 12 22 5 20 8M2 16H13C20 16 14 24 11 20',
+  leaf: 'M20 3C10 3 3 5 3 13a7 7 0 0 0 8 7c7-1 9-9 9-17ZM2 22 15 9M9 15h6M9 15V9',
   layers: 'M2 8L12 3 22 8 12 13ZM2 12L12 17 22 12M2 16L12 21 22 16',
 };
 function icon(element, name) {
@@ -36,7 +37,11 @@ renderer.toneMappingExposure = 1.01;
 
 const Ammo = await window.Ammo({ locateFile: (name) => '/addons/libs/' + name });
 let sim = new Environment(Ammo);
-const { scene, picks, draw, setLighting } = createScene(sim);
+// Optional artist overrides keyed by stable tree ID. See README for the GLB layout.
+const artistModels = {};
+const { scene, picks, draw, setLighting } = await createScene(sim, artistModels);
+for (const tree of sim.trees.slice(2)) $('focus').add(new Option(tree.id, tree.id));
+$('season').onchange = () => sim.setSeason($('season').value);
 const lighting = [['day', 'Daylight'], ['dusk', 'Sunset'], ['moon', 'Moonlight']];
 let lightIndex = 0;
 function changeLighting(next) {
@@ -94,6 +99,7 @@ function setMode(id) {
 const vec = (x, y, z) => new T.Vector3(x, y, z);
 const northShore = vec(-6.76, -0.77, 19.2);
 const breakers = vec(-8.1, -0.82, 21.08);
+const grove = vec(-7.3, 2.76, -6.63);
 function layout() {
   camera.aspect = innerWidth / innerHeight;
   camera.fov = T.MathUtils.clamp(43 / camera.aspect, 43, 64);
@@ -117,16 +123,25 @@ function overview() {
   camera.lookAt(-0.25, 1.1, 0.56);
 }
 function target() {
+  if (focus === 'Grove') return grove;
   if (focus === 'North Shore') return northShore;
   if (focus === 'Breakers') return breakers;
   if (focus === 'Chime') return sim.chime.center;
-  return sim.byId.get(focus).center;
+  const b = sim.byId.get(focus);
+  if (!b.owner) return b.center;
+  const { cut, height } = b.owner;
+  // Include the stump in the frame and keep tracking the moving crown.
+  return b.center.clone().addScaledVector(b.axes[1], (0.1 * height - cut) / (height - cut));
 }
 function select(id) {
   if (id === 'home') return overview();
   setMode(id);
   if (!id) return;
   const offset = {
+    Grove: [8.48, -1.16, -4.44],
+    'Shore pine': [10.7, 3.21, -2.8],
+    Spruce: [3.8, 1.4, 11.6],
+    Birch: [3.7, 1.15, 9.54],
     'North Shore': [5.75, 4.4, -6.15],
     Breakers: [3.6, 1.53, -2.62],
     Brazier: [3.1, 1.6, -2.6],
@@ -135,8 +150,8 @@ function select(id) {
     'High wall': [7, 5.2, -4.75],
     'Low wall': [-5, 2.85, -1.62],
     Rock: [1.65, 1.84, 1.1],
-    'Old tree': [-6, 3, 7],
-    Oak: [4, 3.5, 7],
+    'Old tree': [-5.5, 0.8, 6.7],
+    Oak: [-7.4, 1.42, 4.35],
     Banner: [2, 1.2, 4.7],
     Gate: [3.25, 2.1, 5],
     Chime: [1.23, 0.42, 3.95],
@@ -144,7 +159,7 @@ function select(id) {
     Hearth: [-1.4, 4.55, 7.4],
     'West crate': [1.45, 3.2, 5.6],
     'East crate': [1.45, 3.2, 5.6],
-  }[id];
+  }[id] ?? [4, 1.64, Math.max(7.5, sim.byId.get(id).owner.height * 1.51)];
   controls.target.copy(target());
   camera.position
     .copy(target())
@@ -213,9 +228,19 @@ function updateCamera(dt) {
     if (focus === 'Gate')
       readout +=
         '\n' + (part.detached ? 'Detached' : Math.round((Math.abs(part.theta) * 180) / Math.PI) + '° open');
-    if (focus === 'Oak' || focus === 'Old tree')
-      readout += '\n' + sim.trees.find((t) => t.id === focus).state;
-    if ($('reading').textContent !== readout) $('reading').textContent = readout;
+    if (part?.owner) {
+      const tree = part.owner;
+      readout += '\n' + tree.species + ' · ' + (tree.immersed > 0.4 ? 'floating' : tree.state);
+    }
+    const ignite = $('ignite');
+    const disabled = !!part && part.wetness >= 0.08;
+    const hidden = !part?.owner || part.burning;
+    if (ignite.hidden !== hidden) ignite.hidden = hidden;
+    if (ignite.disabled !== disabled) {
+      ignite.disabled = disabled;
+      ignite.textContent = disabled ? 'Wood is wet' : 'Ignite tree';
+    }
+    if ($('measure').textContent !== readout) $('measure').textContent = readout;
   }
   camera.position.y = T.MathUtils.clamp(camera.position.y, 0.26, 58);
   camera.position.x = T.MathUtils.clamp(camera.position.x, -47, 47);
@@ -382,6 +407,7 @@ function reset() {
   sim.dispose();
   silence();
   sim = new Environment(Ammo, wind.speed, wind.bearing);
+  sim.setSeason($('season').value);
   wind = sim.wind;
   if (id) {
     camera.position.add(target()).sub(oldTarget);
@@ -458,6 +484,12 @@ $('gust').onclick = () => {
   setPlaying(true);
   updateUI();
 };
+$('ignite').onclick = () => {
+  const fuel = sim.byId.get(focus);
+  if (!fuel?.owner || fuel.burning || fuel.wetness >= 0.08) return;
+  fuel.fire += 1;
+  setPlaying(true);
+};
 $('reset').onclick = reset;
 $('play').onclick = () => setPlaying(!playing);
 $('step').onclick = () => {
@@ -530,6 +562,9 @@ let last = performance.now(),
   prevAge = Infinity;
 const lastPosition = vec(),
   lastRotation = new T.Quaternion();
+// Reduce fine foliage only after sustained missed frames. The wind, wood
+// and contact tests always run at the same fixed rate.
+let slowFrames = 0, lowDetail = false;
 let renderedModel,
   renderedState = '';
 function frame(now) {
@@ -551,6 +586,7 @@ function frame(now) {
   const state = [
     sim.tick,
     lightIndex,
+    sim.season,
     wind.bearing,
     wind.speed,
     $('overlay').checked,
@@ -574,7 +610,12 @@ function frame(now) {
   renderedState = state;
   lastPosition.copy(camera.position);
   lastRotation.copy(camera.quaternion);
-  draw(sim, $('overlay').checked, $('height').value);
+  if (playing && delta > 0) {
+    slowFrames = T.MathUtils.clamp(slowFrames + (delta > 0.022 ? 2 : -1), 0, 180);
+    if (slowFrames >= 120) lowDetail = true;
+    if (slowFrames === 0) lowDetail = false;
+  }
+  draw(sim, $('overlay').checked, $('height').value, camera, lowDetail);
   scene.fog.density = 0.0135 * Math.min(1, 29 / camera.position.length());
   renderer.render(scene, camera);
   requestAnimationFrame(frame);
@@ -582,7 +623,7 @@ function frame(now) {
 $('windPanel').hidden = innerWidth < 740 || innerHeight < 480;
 $('panelSwitch').setAttribute('aria-expanded', !$('windPanel').hidden);
 layout();
-select('North Shore');
+select('Grove');
 setPlaying(true);
 updateUI();
 frame(last);

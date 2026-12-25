@@ -41,6 +41,7 @@
           <select id="focus" aria-label="Camera focus">
             <option value="">Free flight</option>
             <option value="home">Overview</option>
+            <option>Grove</option>
             <option>North Shore</option>
             <option>Breakers</option>
             <option>Brazier</option>
@@ -72,7 +73,19 @@
           <span id="lightIcon" data-icon="day"></span>
           <span id="lightName">Daylight</span>
         </button>
-        <div id="reading" class="glass" hidden></div>
+        <label class="glass camera-menu seasons" title="Season">
+          <span data-icon="leaf"></span>
+          <select id="season" aria-label="Season">
+            <option>Late summer</option>
+            <option>Autumn</option>
+            <option>First snowfall</option>
+          </select>
+          <span data-icon="down"></span>
+        </label>
+        <div id="reading" class="glass" hidden>
+          <div id="measure"></div>
+          <button id="ignite" hidden>Ignite tree</button>
+        </div>
       </div>
       <aside class="glass wind-panel" id="windPanel" aria-label="Wind controls">
         <div class="row heading">
@@ -165,6 +178,15 @@
       </div>
       <p>Drag the compass to set where wind comes from. Try these experiments at <b>12 m/s</b>.</p>
       <ul>
+        <li>
+          <b>Grove</b> — Change the season beside the lighting button. Pause to compare the same
+          branches or watch an autumn gust carry leaves across the island.
+        </li>
+        <li>
+          <b>0° · Falling timber</b> — Select <b>Oak</b> and click <b>Ignite tree</b>.
+          Press <kbd>G</kbd> and watch the burning wood settle against the soil. Select
+          <b>Shore pine</b> to see its crown in the surf. Press <kbd>R</kbd> to start over.
+        </li>
         <li>
           <b>0° · North Shore</b> — Press <kbd>G</kbd> as a wave approaches the rocks. Watch the spray
           reach the posts and brazier. Select <b>Breakers</b> for a close view. Reset, then try

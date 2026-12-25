@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import { Vector3 } from 'three';
+import Ammo from './physics.mjs';
+import { Environment } from '../environment-model.js';
+import { section } from '../environment-trees.js';
+import { treeGeometry } from '../environment-vegetation.js';
+import { sampleWind, pose, firstContact } from '../environment-wind.js';
+import { SEA, bed, sample } from '../environment-coast.js';
+
+const advance = (s, n) => { for (let i = 0; i < n; i++) s.step(); };
+const V = (x, y, z) => new Vector3(x, y, z);
+
+function checkStructure(t) {
+  const { leader, limbs, height, cut } = t;
+  assert.ok(leader[0].r > leader.at(-1).r * 10);
+  if (cut) {
+    const butt = leader[0], top = t.stumpPath.at(-1);
+    assert.ok(Math.abs(butt.r - top.r) < 1e-6);
+    assert.ok(butt.p.clone().add(t.trunk.center).distanceTo(top.p.clone().add(t.stump.center)) < 1e-6);
+  }
+  for (const { spine, root, end } of limbs) {
+    const u = (root.p.y + t.trunk.half.y) / (height - cut);
+    assert.ok(spine[0].p.distanceTo(section(leader, u).p) < 1e-6, 'limb starts on stem');
+    assert.ok(spine[0].r < root.r && spine.at(-1).r < spine[0].r);
+    assert.ok(spine.some(({ p }, i) =>
+      p.distanceTo(root.p.clone().lerp(end, i / (spine.length - 1))) > 0.001), 'curved limb');
+  }
+  const segments = t.wood.filter(b => b.id.includes('/trunk-'));
+  for (const [i, b] of segments.entries()) {
+    const axis = V(0, b.half.y, 0).applyQuaternion(b.orientation);
+    assert.ok(b.offset.clone().sub(axis).distanceTo(section(leader, i / segments.length).p) < 1e-6);
+    assert.ok(b.offset.clone().add(axis).distanceTo(section(leader, (i + 1) / segments.length).p) < 1e-6);
+  }
+}
+
+const sim = new Environment(Ammo);
+try {
+  assert.equal(sim.fallenObstacles().length, 0);
+  assert.deepEqual(new Set(sim.trees.map(t => t.species)), new Set(['pine','spruce','birch','aspen','oak']));
+  assert.equal(new Set(sim.trees.map(t => t.id)).size, sim.trees.length);
+  for (const t of sim.trees) {
+    checkStructure(t);
+    assert.ok(t.trunk.fuel && t.crown.fuel && t.wood.length);
+    assert.ok(!sim.physics.bodies.has(t.crown), 'the canopy cannot prop up a fallen tree');
+    const g = treeGeometry(t);
+    assert.ok(g.attributes.position.array.every(Number.isFinite));
+    assert.ok(g.attributes.normal.array.every(Number.isFinite));
+    assert.ok(g.drawRange.start > 0 && g.drawRange.start === g.userData.closeStart);
+    assert.ok(g.userData.distant < g.index.count - g.drawRange.start);
+    // Both levels use the same leaves. Dropping whole sprays would leave
+    // large holes when zooming out, especially on the conifers.
+    const far = new Set(g.index.array.subarray(0, g.userData.distant));
+    for (let i = 0; i < g.attributes.plant.count; i++) {
+      if (g.attributes.plant.getY(i) && g.attributes.uv.getY(i) === 0)
+        assert.ok(far.has(i), 'missing distant leaf base on ' + t.id);
+    }
+    assert.equal(g.attributes.plant.count, g.attributes.position.count);
+    assert.ok(g.index.array.every(i => i < g.attributes.position.count));
+    g.dispose();
+  }
+  advance(sim, 35);
+  assert.equal(sim.leaves.length, 0);
+  sim.setSeason('Autumn');
+  advance(sim, 35);
+  assert.ok(sim.leaves.length > 0 && sim.leaves.every(p => !p.owner.owner.conifer));
+  const oak = sim.byId.get('Oak').owner;
+  assert.ok(oak.sway.length() > 0);
+  oak.trunk.fire = 1;
+  sim.wind.trigger();
+  advance(sim, 360);
+  assert.ok(oak.trunk.burning && oak.state === 'uprooted', 'fire follows released timber');
+  const shore = sim.byId.get('Shore pine').owner;
+  assert.ok(shore.immersed > 0 && shore.trunk.wetness > 0, 'shoreline immersion');
+  const probe = oak.wood[0].center;
+  const surface = sim.woodSurfaceAt(probe.x, probe.z);
+  assert.equal(surface.treeId, 'Oak');
+  assert.ok(surface.normal.y > 0 && surface.y > probe.y);
+  assert.equal(sim.woodSurfaceAt(probe.x, probe.z, surface.y - 0.001, surface.y - 0.002), null);
+  const fork = oak.wood.find(p => p.id.includes('/limb-'));
+  assert.ok(sim.woodSurfaceAt(fork.center.x, fork.center.z).treeId === 'Oak');
+  assert.equal(sim.woodSurfaceAt(29, -23), null);
+  const before = oak.trunk.center.clone(), tick = sim.tick;
+  sim.setSeason('First snowfall');
+  assert.equal(sim.leaves.length, 0);
+  assert.equal(sim.tick, tick);
+  assert.ok(oak.trunk.burning && before.equals(oak.trunk.center));
+  for (const bearing of [90, 270]) {
+    sim.wind.bearing = bearing;
+    sim.wind.speed = 25;
+    sim.wind.trigger();
+    advance(sim, 180);
+    const drift = Math.hypot(oak.trunk.center.x - before.x, oak.trunk.center.z - before.z);
+    assert.ok(drift < 0.02, 'gust displacement ' + drift + ' m');
+    assert.equal(sim.leaves.length, 0);
+  }
+  for (const species of ['pine','spruce','birch','aspen','oak'])
+    assert.ok(sim.trees.some(t => t.species === species && t.state !== 'standing'), species + ' released');
+  for (let j = -20; j <= 20; j += 1.5) for (let i = -20; i <= 20; i += 1.5) {
+    const p = V(i, 0.6, j), q = V(i + 0.85, 0.43, j + 0.27);
+    assert.ok(sim.local(p).equals(sampleWind(p, sim.wind.velocity, sim.solids)));
+    assert.equal(firstContact(p,q,sim.grid.along(p,q))?.hit, firstContact(p,q,sim.solids)?.hit);
+  }
+} finally {
+  sim.dispose();
+}
+
+const sea = new Environment(Ammo, 0);
+try {
+  const tree = sea.byId.get('Oak').owner;
+  const b = tree.trunk;
+  tree.state = 'uprooted';
+  b.center.set(1, SEA + 0.95, 28);
+  b.rotation.setFromAxisAngle(V(0,0,1), Math.PI / 2);
+  pose(b);
+  b.burning = true;
+  b.heat = 1;
+  sea.physics.release(b, V(0,0,0), tree.crown);
+  advance(sea, 300);
+  assert.ok(!b.burning && b.wetness > 0.7);
+  assert.ok(Math.abs(b.center.y - SEA) < 0.12 && tree.motion.length() < 0.05, 'floating in calm water');
+  assert.ok(b.center.y - tree.radius > sample(bed, b.center.x, b.center.z));
+  const rest = b.center.y;
+  sea.wind.speed = 12;
+  sea.wind.bearing = 90;
+  let bob = 0, pitch = 0;
+  for (let j = 0; j < 220; j++) {
+    sea.step();
+    bob = Math.max(bob, Math.abs(b.center.y - rest));
+    pitch = Math.max(pitch, Math.abs(b.axes[1].y));
+  }
+  assert.ok(bob > 0.01 && pitch > 0.01, 'a moving wave lifts each end independently');
+  assert.ok(sea.woodSurfaceAt(b.center.x, b.center.z).velocity.length() > 0);
+} finally {
+  sea.dispose();
+}
+const reset = new Environment(Ammo);
+assert.equal(reset.fallenObstacles().length, 0);
+assert.equal(reset.physics.free.length, 0);
+reset.dispose();
+console.log('Vegetation geometry, seasons, wind, falling wood, obstacle queries, cooling and flotation passed.');

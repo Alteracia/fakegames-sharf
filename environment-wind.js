@@ -85,10 +85,6 @@ export function firstContact(a, b, solids, owner) {
     time = Infinity;
   for (const o of solids) {
     if (o === owner || o.solid === false) continue;
-    // Most sea spray is metres away from the props. For a box with no
-    // rotation during this step, reject a segment wholly outside the same
-    // side of its bounding sphere before transforming either endpoint.
-    // Rotating debris still needs the two local poses below.
     if (o.prevInverse.equals(o.inverse)) {
       const r = o.radius;
       const ax = a.x - o.previous.x, bx = b.x - o.center.x;
@@ -112,6 +108,42 @@ function upright(o) {
   b.rotation.setFromAxisAngle(Y, o.angle || 0);
   b.shelterLength = o.shelterLength;
   return pose(b);
+}
+
+// Keep the input order for ties. Fine wind and contact tests still run on
+// the original oriented shapes. Long sweeps fall back to the full list.
+export class ObstacleGrid {
+  constructor(solids) {
+    this.solids = solids;
+    this.cells = new Map();
+    this.refresh();
+  }
+  refresh() {
+    for (const cell of this.cells.values()) {
+      cell.wind.length = 0;
+      cell.contact.length = 0;
+    }
+    for (const o of this.solids) {
+      const { x, z } = o.center;
+      const sweep = o.radius + 1.5 + o.previous.distanceTo(o.center);
+      const reach = Math.max(sweep, o.radius + (o.shelterLength ?? o.height * 1.25) + 1);
+      for (let j = Math.floor((z - reach) / 4); j <= Math.floor((z + reach) / 4); j++)
+        for (let i = Math.floor((x - reach) / 4); i <= Math.floor((x + reach) / 4); i++) {
+          const key = i + 1024 * j;
+          let cell = this.cells.get(key);
+          if (!cell) this.cells.set(key, cell = { wind: [], contact: [] });
+          cell.wind.push(o);
+          if (Math.abs(i * 4 + 2 - x) <= sweep + 2 && Math.abs(j * 4 + 2 - z) <= sweep + 2)
+            cell.contact.push(o);
+        }
+    }
+  }
+  at(p) {
+    return this.cells.get(Math.floor(p.x / 4) + 1024 * Math.floor(p.z / 4));
+  }
+  along(a, b) {
+    return a.distanceToSquared(b) > 2.25 ? this.solids : this.at(a)?.contact ?? [];
+  }
 }
 
 export function sampleWind(point, wind, obstacles, ignore = null, result = new Vector3()) {

@@ -67,12 +67,28 @@ function wetShore(material, uniforms) {
       `varying vec3 bankPos;
     varying float upFace;
     uniform sampler2D surface,grain,foamMap,ripples;
-    uniform float count,cell,sea,clock;
+    uniform float count,cell,sea,clock,season;
     uniform vec2 drift;
     ` +
       shader.fragmentShader.replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
+      if(bankPos.y>sea+.22) {
+        vec3 face = normalize(cross(dFdx(bankPos),dFdy(bankPos)));
+        vec2 turf = bankPos.xz + bankPos.y*.38;
+        float coarse = texture2D(grain, turf*.091).b;
+        float tuft = texture2D(grain, turf*.68).b;
+        float lint = texture2D(grain, turf*3.47).b;
+        float marks = .45*coarse+.36*tuft+.19*lint;
+        diffuseColor.rgb *= clamp(.93 + 1.9*(marks-.5) + .42*(lint-.5),.44,1.34);
+        float green = smoothstep(-.02,.04,diffuseColor.g-diffuseColor.r);
+        if(season>.5) diffuseColor.rgb *= mix(vec3(1.),vec3(1.46,.76,.53),green*.94);
+        if(season>1.5) {
+          float snow = smoothstep(.34,.59,marks+.21*(face.y-1.)+.11*(tuft-.5));
+          snow *= smoothstep(sea+.25,sea+.95,bankPos.y)*smoothstep(.2,.82,face.y);
+          diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.73,.79,.84)*(.88+.21*lint),snow);
+        }
+      }
       if(bankPos.y<sea+1.08) {
         vec2 uvBank=bankPos.xz/(cell*count)+.5;
         vec4 wash=texture2D(surface,uvBank);
@@ -498,6 +514,7 @@ export function createWater(scene, sun) {
     const pit = sim.brazier.center;
     material.uniforms.fire.value.set(pit.x, pit.y + 0.72, pit.z, sim.brazier.burning ? 1 : 0);
     material.uniforms.clock.value = sim.time;
+    material.uniforms.season.value = sim.season === 'Late summer' ? 0 : sim.season === 'Autumn' ? 1 : 2;
     material.uniforms.wind.value.set(waves.breeze.x, waves.breeze.z);
     material.uniforms.drift.value.set(waves.drift.x, waves.drift.z);
     for (let i = 0; i < bed.length; i++) {
@@ -515,6 +532,7 @@ export function createWater(scene, sun) {
     material.uniforms.sunLight.value.copy(sun.color).multiplyScalar(sun.intensity / 2.36);
     material.uniforms.skyLight.value.setHex(sky.fill);
   };
+  material.uniforms.season = { value: 0 };
   update.wet = (mat) => wetShore(mat, material.uniforms);
   return update;
 }

@@ -1,5 +1,6 @@
 import { Vector3, MathUtils } from 'three';
-import { Wind, sampleWind, obstacle, pose, firstContact, stepChime } from './environment-wind.js';
+import { Wind, sampleWind, obstacle, pose, firstContact, stepChime, ObstacleGrid } from './environment-wind.js';
+import { plantTrees, woodSurface, seasons } from './environment-trees.js';
 import { DebrisWorld } from './environment-physics.js';
 import { Surf } from './environment-surf.js';
 import { groundHeight, bed, sample } from './environment-coast.js';
@@ -68,31 +69,10 @@ export class Environment {
       detached: false,
     });
     for (const x of [2.52, 5.23]) make('Post ' + x, x, 1.05, 2.4, 0.2, 2.1, 0.2, true);
-    this.trees = [];
-    for (const [id, x, z, height, old] of [
-      ['Old tree', -6.7, -5.7, 3.85, true],
-      ['Oak', 2.45, -5.6, 4.35, false],
-    ]) {
-      const cut = old ? height * 0.51 : 0;
-      const trunk = make(id, x, (height + cut) / 2, z, 0.49, height - cut, 0.49, true);
-      if (old) make('Stump', x, cut / 2, z, 0.52, cut, 0.52, true);
-      const crown = make(id + ' canopy', x, height, z, 2.12, 1.74, 2.0, true);
-      const tree = {
-        id,
-        old,
-        height,
-        base: v(x, cut, z),
-        trunk,
-        crown,
-        state: 'standing',
-        sway: v(),
-        velocity: v(),
-        load: 0,
-        leaves: 0,
-      };
-      trunk.owner = crown.owner = tree;
-      this.trees.push(tree);
-    }
+    this.trees = plantTrees(make, randomStream);
+    this.season = seasons[0];
+    this.leafRandom = randomStream(863);
+    this.leaves = [];
     this.cloth = make('Banner', -6.2, 2.01, 3.7, 2.2, 1.42, 0.09, true);
     this.cloth.enabled = false; // Permeable fabric catches the wind.
     this.cloth.bend = v();
@@ -122,17 +102,35 @@ export class Environment {
       shoreProp('Mooring', -4.55, 19.22, 0.31, 0.94),
     ];
     this.physics = new DebrisWorld(Ammo, this.solids);
+    this.grid = new ObstacleGrid(this.solids);
     this.forces = (box) => this.local(box.center, box.owner || box);
   }
+  setSeason(season) {
+    if (!seasons.includes(season)) throw new RangeError('Unknown season: ' + season);
+    this.season = season;
+    if (season !== 'Autumn') {
+      this.leaves.length = 0;
+      for (const tree of this.trees) tree.leaves = 0;
+    }
+  }
+  fallenObstacles() {
+    return this.trees.filter(t => t.state !== 'standing').flatMap(t => t.wood);
+  }
+  woodSurfaceAt(x, z, ceiling, low) {
+    return woodSurface(this.trees, x, z, ceiling, low);
+  }
   local(point, ignore = null, out) {
-    return sampleWind(point, this.wind.velocity, this.solids, ignore, out);
+    const candidates = this.moving ? this.solids : this.grid.at(point)?.wind ?? [];
+    return sampleWind(point, this.wind.velocity, candidates, ignore, out);
   }
   emit(type, box, details = {}) {
     this.events.push({ tick: this.tick, type, id: box.id, ...details });
   }
   particle(type, pos, vel, life, owner = null) {
-    if (this.particles.length >= 650) return;
-    this.particles.push({
+    const leaf = type === 'leaf';
+    const pool = leaf ? this.leaves : this.particles;
+    if (pool.length >= (leaf ? 420 : 650)) return;
+    pool.push({
       type,
       pos,
       prev: pos.clone(),
@@ -140,7 +138,7 @@ export class Environment {
       life,
       maxLife: life,
       owner,
-      spin: this.random(0, 6.28),
+      spin: (leaf ? this.leafRandom : this.random)(0, 6.28),
     });
   }
   updateGate() {
@@ -199,16 +197,17 @@ export class Environment {
     trunk.rotation.setFromUnitVectors(up, up.clone().add(tree.sway).normalize());
     pose(trunk);
     trunk.center.copy(base).add(trunk.axes[1]);
-    crown.center.copy(trunk.center).add(trunk.axes[1]);
+    crown.center.copy(tree.crownOffset).applyQuaternion(trunk.rotation).add(trunk.center);
     crown.rotation.copy(trunk.rotation);
     pose(crown);
-    this.physics.follow(crown);
     this.physics.follow(trunk);
-    tree.leaves += Math.max(0, speed - 8) * STEP * 1.95;
+    if (!tree.conifer && this.season === 'Autumn')
+      tree.leaves += Math.max(0, speed - 8) * STEP * 1.4;
     while (tree.leaves >= 1) {
       tree.leaves--;
-      const r = this.random;
-      const pos = crown.center.clone().add(v(r(-1, 1), r(-0.6, 0.9), r(-1, 1)));
+      const r = this.leafRandom;
+      const tip = tree.limbs[Math.floor(r() * tree.limbs.length)].end;
+      const pos = tip.clone().applyQuaternion(trunk.rotation).add(trunk.center);
       this.particle(
         'leaf',
         pos,
@@ -220,9 +219,12 @@ export class Environment {
         crown
       );
     }
-    tree.load = Math.max(0, tree.load + (speed ** 2 - (tree.old ? 28 : 35) ** 2) * STEP);
+    // Meadow specimens retain their thresholds. Sturdier trees survive
+    // moderate gusts so the island does not lose its whole forest at once.
+    const limit = tree.old ? 28 : tree.id === 'Oak' || tree.id === 'Shore pine' ? 35 : 40 + tree.seed % 19;
+    tree.load = Math.max(0, tree.load + (speed ** 2 - limit ** 2) * STEP);
     if (tree.load > (tree.old ? 160 : 325)) {
-      tree.state = tree.old ? 'snapped' : 'uprooted';
+      tree.state = tree.cut ? 'snapped' : 'uprooted';
       this.physics.release(trunk, flow, crown);
       this.emit(tree.state, trunk);
     }
@@ -242,6 +244,10 @@ export class Environment {
     }
   }
   flamePoint(box) {
+    if (box.owner && !box.soft) {
+      const path = box.owner.leader;
+      return path[(path.length - 1) / 2].p.clone().applyQuaternion(box.rotation).add(box.center);
+    }
     // Flames rise from the fuel bed or from the sides of burning objects.
     const exposed = box === this.camp || box === this.brazier ? 0.5 : box === this.gate ? 0.17 : 0.015;
     return box.center.clone().addScaledVector(up, box.height * exposed);
@@ -258,15 +264,26 @@ export class Environment {
           const pos = this.flamePoint(box).add(v(r(-0.18, 0.18), r(0, 0.15), r(-0.18, 0.18)));
           this.particle('fire', pos, v(r(-0.4, 0.4), r(0.35, 1.25), r(-0.4, 0.4)), r(0.52, 1.04), box);
         }
+    this.moveParticles(this.particles);
+    this.moveParticles(this.leaves);
+    for (const box of this.solids) {
+      const before = box.wetness;
+      const change = exchange(box, STEP);
+      if (change) this.emit(change, box);
+      if (before < 0.24 && box.wetness >= 0.24) this.emit('wet', box);
+    }
+  }
+  moveParticles(pool) {
     const flow = v();
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const p = this.particles[i],
+    for (let i = pool.length - 1; i >= 0; i--) {
+      const p = pool[i],
         { pos, vel, type, owner } = p;
       if (p.falling) {
         vel.y = Math.max(-1.6, vel.y - 2.7 * STEP);
         pos.y += vel.y * STEP;
         p.spin += 2 * STEP;
-        if (pos.y <= 0.03) this.particles.splice(i, 1);
+        p.life -= STEP;
+        if (p.life <= 0 || pos.y <= Math.max(sample(bed, pos.x, pos.z), this.surf.waves.at(pos.x, pos.z))) pool.splice(i, 1);
         continue;
       }
       p.prev.copy(pos);
@@ -284,7 +301,7 @@ export class Environment {
       p.spin += STEP * (leaf ? 6 : 3);
       // A detached leaf can emerge from a permeable canopy, but must
       // still collide with surfaces on the far side.
-      const contact = firstContact(p.prev, pos, this.solids, owner);
+      const contact = firstContact(p.prev, pos, this.grid.along(p.prev, pos), owner);
       if (contact) {
         const { hit, time } = contact;
         pos.lerpVectors(p.prev, pos, time);
@@ -301,13 +318,7 @@ export class Environment {
         pos.x * pos.x + pos.z * pos.z < 196
           ? 0.012
           : Math.max(sample(bed, pos.x, pos.z), this.surf.waves.at(pos.x, pos.z));
-      if (p.life <= 0 || pos.y < floor || pos.length() > 34) this.particles.splice(i, 1);
-    }
-    for (const box of this.solids) {
-      const before = box.wetness;
-      const change = exchange(box, STEP);
-      if (change) this.emit(change, box);
-      if (before < 0.24 && box.wetness >= 0.24) this.emit('wet', box);
+      if (p.life <= 0 || pos.y < floor || pos.length() > 34) pool.splice(i, 1);
     }
   }
   step() {
@@ -315,9 +326,12 @@ export class Environment {
     this.time = ++this.tick * STEP;
     this.wind.advance(STEP);
     for (const b of this.solids) remember(b);
+    this.moving = true;
     this.updateGate();
     for (const t of this.trees) this.updateTree(t);
-    this.physics.step(STEP, this.forces);
+    this.physics.step(STEP, this.forces, this.surf.waves);
+    this.grid.refresh();
+    this.moving = false;
     this.updateHanging();
     this.surf.advance(this, STEP);
     this.updateParticles();
