@@ -39,7 +39,7 @@ const Ammo = await window.Ammo({ locateFile: (name) => '/addons/libs/' + name })
 let sim = new Environment(Ammo);
 // Optional artist overrides keyed by stable tree ID. See README for the GLB layout.
 const artistModels = {};
-const { scene, picks, draw, setLighting } = await createScene(sim, artistModels);
+const { scene, picks, clickTargets, draw, setLighting } = await createScene(sim, artistModels);
 for (const tree of sim.trees.slice(2)) $('focus').add(new Option(tree.id, tree.id));
 $('season').onchange = () => sim.setSeason($('season').value);
 const lighting = [['day', 'Daylight'], ['dusk', 'Sunset'], ['moon', 'Moonlight']];
@@ -87,7 +87,9 @@ function hints() {
     ? '<span>Drag to orbit</span><span>Scroll to zoom</span><span><kbd>Esc</kbd> Free flight</span>'
     : '<span><kbd>W A S D</kbd> Fly</span><span>Drag to look</span><span>Click to focus</span>';
 }
+let selectedFuel = null, selectedPoint;
 function setMode(id) {
+  selectedFuel = null;
   focus = id;
   $('focus').value = id;
   $('reading').hidden = !focus;
@@ -227,7 +229,13 @@ function updateCamera(dt) {
     if (part?.fuel)
       readout +=
         '\n' +
-        (!part.remaining ? 'Burned out' : part.burning ? 'Burning' : part.wetness > 0.08 ? 'Wet' : 'Dry') +
+        (!part.remaining
+          ? 'Burned out'
+          : part.burning || part.owner?.crown.burning
+            ? 'Burning'
+            : part.wetness > 0.08
+              ? 'Wet'
+              : 'Dry') +
         '  ·  ' +
         Math.round(part.wetness * 100) +
         '% wet';
@@ -241,11 +249,25 @@ function updateCamera(dt) {
       readout += '\n' + tree.species + ' · ' + (tree.immersed > 0.4 ? 'floating' : tree.state);
     }
     const ignite = $('ignite');
-    const disabled = !!part && (!part.remaining || part.wetness >= 0.08);
-    const hidden = !part?.owner || part.burning;
-    if (ignite.hidden !== hidden) ignite.hidden = hidden;
-    ignite.disabled = disabled;
-    const label = !part?.remaining ? 'Burned out' : disabled ? 'Wood is wet' : 'Ignite tree';
+    const fuel = selectedFuel;
+    ignite.hidden = !part?.owner;
+    ignite.disabled = !fuel || !fuel.remaining || fuel.burning || fuel.wetness >= 0.08;
+    const label = !fuel
+      ? 'Click a spot on the tree'
+      : !fuel.remaining
+        ? 'Burned out'
+        : fuel.burning
+          ? 'Burning'
+          : fuel.wetness >= 0.08
+            ? 'Spot is wet'
+            : 'Ignite tree';
+    if (fuel)
+      readout +=
+        '\nSelected · ' +
+        (fuel.thin ? 'Twigs and foliage' : 'Wood') +
+        ' · ' +
+        Math.round(fuel.remaining * 100) +
+        '% fuel';
     if (ignite.textContent !== label) ignite.textContent = label;
     if ($('measure').textContent !== readout) $('measure').textContent = readout;
   }
@@ -253,17 +275,41 @@ function updateCamera(dt) {
   camera.position.x = T.MathUtils.clamp(camera.position.x, -47, 47);
   camera.position.z = T.MathUtils.clamp(camera.position.z, -72, 72);
 }
-function pick() {
+function pick(click = false) {
   ray.setFromCamera(mouse, camera);
-  const hit = ray.intersectObjects(picks, true)[0];
+  const hit = ray.intersectObjects(click ? clickTargets : picks, true).find(({ object, face }) => {
+    if (!object.visible) return false;
+    if (object.userData.crown && !sim.byId.get(object.userData.crown).remaining) return false;
+    const fuel = object.userData.fuelAt?.(face.a);
+    if (!fuel?.thin) return true;
+    const plant = object.geometry.attributes.plant;
+    const cutoff = sim.season === 'Autumn' ? 0.22 : sim.season === 'First snowfall' ? 0.973 : 0;
+    const broadLeaf = plant.getY(face.a) === 1;
+    return fuel.remaining && (!broadLeaf || plant.getZ(face.a) >= cutoff);
+  });
   if (!hit) return '';
   let g = hit.object;
   while (!g.userData.id) g = g.parent;
-  return g.userData.id
+  const id = g.userData.id
     .replace(' canopy', '')
     .replace('Chime post', 'Chime')
     .replace(/^Post .*/, 'Gate')
     .replace('Stump', 'Old tree');
+  if (click) {
+    if (focus !== id) select(id);
+    selectedFuel = hit.object.userData.fuelAt?.(hit.face.a) ?? null;
+    if (selectedFuel) {
+      // Keep the point in joint coordinates so swaying and falling move it.
+      const origin = hit.object.worldToLocal(hit.point.clone());
+      const joint = hit.object.geometry.attributes.branch.getX(hit.face.a);
+      if (joint) {
+        const pose = selectedFuel.box.owner.rig.joints[joint];
+        origin.sub(pose.offset).applyQuaternion(pose.rotation.clone().invert());
+      }
+      selectedPoint = { origin, joint, point: hit.point.clone() };
+    }
+  }
+  return id;
 }
 function point(e) {
   mouse.set((e.clientX / innerWidth) * 2 - 1, 1 - (e.clientY / innerHeight) * 2);
@@ -304,8 +350,7 @@ canvas.addEventListener('pointerup', (e) => {
   if (!e.isPrimary) return;
   if (dragging && !pointerMoved && e.button === 0) {
     point(e);
-    const id = pick();
-    if (id) select(id);
+    pick(true);
   }
   dragging = null;
 });
@@ -409,6 +454,7 @@ function changeWind(value) {
   updateUI();
 }
 function reset() {
+  selectedFuel = null;
   const id = focus,
     oldTarget = id && target().clone();
   const shoots = new Map(sim.trees.map(t => [t.id, t.rig.shoots]));
@@ -419,6 +465,7 @@ function reset() {
   for (const tree of sim.trees) tree.rig.bind(shoots.get(tree.id));
   sim.shrubs = shrubs;
   for (const shrub of shrubs) shrub.reset();
+  sim.fireSections.updatePositions();
   sim.setSeason($('season').value);
   wind = sim.wind;
   if (id) {
@@ -497,8 +544,9 @@ $('gust').onclick = () => {
   updateUI();
 };
 $('ignite').onclick = () => {
-  const fuel = sim.byId.get(focus);
-  if (!fuel?.owner || !fuel.remaining || fuel.burning || fuel.wetness >= 0.08) return;
+  const fuel = selectedFuel;
+  if (!fuel?.remaining || fuel.burning || fuel.wetness >= .08) return;
+  fuel.ignition = selectedPoint;
   fuel.fire += 1;
   setPlaying(true);
 };

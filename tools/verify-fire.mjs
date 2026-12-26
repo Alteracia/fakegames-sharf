@@ -97,7 +97,9 @@ try {
   sim.wind.speed = 0;
   sim.wind.advance(0);
   sim.setSeason('Late summer');
-  oak.remaining = .06;
+  // Deplete only the sections reached by this fire. The rest of the oak
+  // is still dry wood, even after the gust blows out the dying flame.
+  for (const s of oak.sections) if (s.burning) s.remaining = .06;
   advance(3);
   assert.ok(oak.burning, 'weak flame survives in calm air');
   sim.wind.trigger();
@@ -105,7 +107,8 @@ try {
   assert.ok(!oak.burning && !oak.intensity, 'the same gust now extinguishes the oak');
   oak.fire += 1;
   advance(1);
-  assert.ok(!oak.burning, 'charred oak cannot be manually relit');
+  assert.ok(!oak.sections[0].remaining && !oak.sections[0].burning, 'spent section cannot be relit');
+  assert.ok(oak.remaining>0, 'unburned sections survive the gust');
 } finally {
   sim.dispose();
 }
@@ -114,6 +117,7 @@ function autumnRun(fps) {
   const scene = new Environment(Ammo, 0, 0);
   try {
     const trunk = scene.byId.get('Oak'), field = scene.grassFire;
+    if (fps === 120) scene.smoke.step = () => {}; // Visual density must never affect fire.
     scene.setSeason('Autumn');
     field.contact(trunk.center.x, trunk.center.z, 1);
     let accumulator = 0, airborne = false;
@@ -132,7 +136,7 @@ function autumnRun(fps) {
     assert.ok(airborne, 'wind lifts embers from burning grass');
     scene.setSeason('Late summer');
     assert.ok(!scene.particles.some(p => p.fromGrass) && !field.burning.size);
-    return { char: field.map, fuel: trunk.remaining, wet: scene.crates[0].wetness };
+    return { char: field.map, fuel: trunk.sections.map(s=>s.remaining), wet: scene.crates[0].wetness };
   } finally {
     scene.dispose();
   }

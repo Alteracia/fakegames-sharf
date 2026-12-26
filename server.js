@@ -22,6 +22,8 @@ for (const name of [
   'environment-model.js',
   'environment-field.js',
   'environment-fire.js',
+  'environment-sections.js',
+  'environment-smoke.js',
   'environment-flames.js',
   'environment-trees.js',
   'environment-branches.js',

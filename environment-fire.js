@@ -1,5 +1,5 @@
 import { MathUtils, Vector3 } from 'three';
-import { grassCover } from './environment-field.js';
+import { grassCover, randomStream } from './environment-field.js';
 import { groundHeight } from './environment-coast.js';
 import { firstContact } from './environment-wind.js';
 
@@ -36,7 +36,8 @@ export function exchange(s, dt, wind = 0) {
       s.heat = 0;
       // When the last dry embers scatter, only char remains. A damp
       // or interrupted burn preserves its unburned material.
-      if (s.remaining < 0.1 && s.wetness < 0.08) s.remaining = 0;
+      // A dry scrap of leaf or fabric disintegrates as the gust tears it off.
+      if (s.remaining < (s.thin ? 0.32 : 0.1) && s.wetness < 0.08) s.remaining = 0;
     } else {
       s.intensity = (0.12 + 0.88 * support) * (1 + 1.35 * wind / (wind + 18));
       s.remaining = Math.max(0, s.remaining - dt * (0.5 + 0.5 * s.intensity) / s.duration);
@@ -62,8 +63,28 @@ for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
   neighbours.push({ dx: dx / distance, dz: dz / distance, offset: dx + dz * FIRE_SIZE, distance });
 }
 
+// Placement is shared with the autumn mesh. Litter can also burn on
+// sparse soil where there would be no flammable grass cell.
+export function* litterSites(trees) {
+  const rand = randomStream(902);
+  for (const tree of trees) {
+    if (tree.conifer) continue;
+    for (let i = 0; i < 160; i++) {
+      const a = rand(0, 6.28),
+        r = rand(0.35, 3.28);
+      const x = tree.base.x + r * Math.cos(a),
+        z = tree.base.z + r * Math.sin(a);
+      if (groundHeight(x, z) < -0.51 || Math.sin(3 * x + 2 * z) < -0.37) continue;
+      yield { tree, x, z };
+    }
+  }
+}
+
 export class GrassFire {
-  constructor() {
+  constructor(trees = []) {
+    this.litter = new Set();
+    for (const { x, z } of litterSites(trees))
+      this.litter.add(Math.floor((x + 20) / spacing) + FIRE_SIZE * Math.floor((z + 20) / spacing));
     this.cells = new Array(FIRE_SIZE ** 2);
     this.active = new Set();
     this.burning = new Set();
@@ -84,14 +105,21 @@ export class GrassFire {
   }
   cell(index) {
     if (this.cells[index] !== undefined) return this.cells[index];
-    const x = (index % FIRE_SIZE + 0.5) * spacing - 20;
+    const x = ((index % FIRE_SIZE) + 0.5) * spacing - 20;
     const z = (Math.floor(index / FIRE_SIZE) + 0.5) * spacing - 20;
-    const y = groundHeight(x, z), cover = grassCover(x, z);
-    if (y < -0.56 || x*x + z*z > 18*18 || cover < 0.22) return this.cells[index] = null;
-    return this.cells[index] = {
-      ...thermal(true, false, 2.4 + 2.1 * cover), index, density: cover,
-      center: new Vector3(x, y + 0.13, z), flow: new Vector3(),
-    };
+    const y = groundHeight(x, z),
+      cover = grassCover(x, z);
+    const litter = this.litter.has(index);
+    if (!litter && (y < -0.56 || x * x + z * z > 18 * 18 || cover < 0.22)) return (this.cells[index] = null);
+    return (this.cells[index] = {
+      ...thermal(true, false, litter && cover < 0.22 ? 0.48 : 2.4 + 2.1 * cover),
+      index,
+      litter,
+      thin: litter && cover < 0.22,
+      density: litter ? Math.max(0.85, cover) : cover,
+      center: new Vector3(x, y + 0.13, z),
+      flow: new Vector3(),
+    });
   }
   at(x, z) {
     if (Math.abs(x) >= 18 || Math.abs(z) >= 18) return null;
@@ -101,39 +129,33 @@ export class GrassFire {
     if (!this.autumn && !water) return;
     const cell = this.at(x, z);
     if (!cell?.remaining) return;
-    if (this.autumn) cell.fire += fire;
+    if (this.autumn) cell.fire += cell.litter && fire > 0 && cell.wetness < 0.08 ? Math.max(1, fire) : fire;
     cell.water += water;
     this.active.add(cell);
   }
   // Sample the lower end of standing timber and the length of fallen logs.
   // Fire transfers in either direction, including when a log has moved.
-  touchWood(box, dt) {
-    if (!box.fuel || !box.remaining || box.soft || box.center.y - box.height / 2 > 0.32) return;
-    const axis = box.axes[1];
-    const n = Math.floor(2 * Math.hypot(axis.x, axis.z) / spacing);
+  touchWood(s, dt) {
+    const { x, y, z } = s.pos;
+    const reach = s.box.stemCount && !s.joint ? s.box.half.y / s.box.stemCount : s.radius;
+    if (!s.remaining || y > 0.35 + reach + groundHeight(x, z)) return;
     let hottest = 0;
-    for (let j = 0; j <= n; j++) {
-      const t = n ? 2 * j / n - 1 : -Math.sign(axis.y);
-      const x = box.center.x + axis.x * t, z = box.center.z + axis.z * t;
-      if (box.center.y + axis.y * t > groundHeight(x,z) + 0.35 + box.half.x) continue;
-      for (const [dx, dz] of contactOffsets) {
-        const cell = this.at(x + dx, z + dz);
-        if (!cell?.remaining) continue;
-        hottest = Math.max(hottest, cell.intensity);
-        if (box.burning && !cell.burning) {
-          cell.fire += box.intensity * dt * 1.1;
-          this.active.add(cell);
-        }
+    for (const [dx, dz] of contactOffsets) {
+      const cell = this.at(x + dx, z + dz);
+      if (!cell?.remaining) continue;
+      hottest = Math.max(hottest, cell.intensity);
+      if (s.burning && !cell.burning) {
+        cell.fire += s.intensity * dt * (s.thin ? 4 : 1.1);
+        this.active.add(cell);
       }
     }
-    if (!box.burning) box.fire += hottest * dt * 0.68;
+    if (!s.burning) s.fire += hottest * dt * (s.thin ? 4 : 0.68);
   }
   step(sim, dt) {
     // The stone hearth and elevated metal bowl contain their fuel. They
     // can still ignite dry grass via hot fragments that clear the rim.
-    if (this.autumn) for (const box of sim.solids) {
-      if (box !== sim.camp && box !== sim.brazier) this.touchWood(box, dt);
-    }
+    if (this.autumn)
+      for (const box of sim.fireSections.boxes) for (const s of box.sections) this.touchWood(s, dt);
     // Spread only from last step's front. One patch cannot ignite an
     // entire row during the same step, regardless of iteration order.
     for (const cell of this.burning) {
@@ -146,7 +168,8 @@ export class GrassFire {
         const along = (flow.x * edge.dx + flow.z * edge.dz) / (speed + 5);
         if (firstContact(cell.center, next.center, obstacles, null)) continue;
         const rate = Math.max(0, 0.49 + (along > 0 ? 1.65 : 0.54) * along);
-        next.fire += dt * cell.intensity * rate / (edge.distance ** 3);
+        next.fire +=
+          (dt * cell.intensity * (cell.litter && cell.duration < 1 ? 6 : 1) * rate) / edge.distance ** 3;
         this.active.add(next);
       }
     }

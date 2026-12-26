@@ -108,7 +108,7 @@ export class DebrisWorld {
     body.setAngularVelocity(this.vector(dir.z * 2.7, hingeSpeed, -dir.x * 2.7));
     this.free.push({ body, box, crown, mass, quiet: 0 });
   }
-  buoyancy({ body, box, crown, mass }, waves, dt) {
+  buoyancy({ body, box, mass }, waves, dt) {
     const tree = box.owner;
     const radius = tree.radius * 0.78;
     let wet = 0;
@@ -123,6 +123,8 @@ export class DebrisWorld {
       const fraction = Math.min(1, (level - p.y + radius) / (2 * radius));
       if (fraction <= 0) continue;
       wet += fraction / count;
+      const s = box.sections[Math.floor((i+.5)*box.stemCount/count)];
+      s.water += fraction*dt*5;
       const speed = tree.angular.clone().cross(r).add(tree.motion);
       const weight = mass * fraction / count;
       const lift = Math.max(-8, Math.min(44, 16.9 - 6.6 * speed.y));
@@ -131,10 +133,6 @@ export class DebrisWorld {
       body.applyForce(this.vector(-3 * weight * speed.x, weight * lift, -3 * weight * speed.z), this.arm);
     }
     tree.immersed = wet;
-    box.water += wet * dt * 5;
-    const tip = crown.center;
-    if (waves.at(tip.x, tip.z) > tip.y && waves.at(tip.x, tip.z) > sample(bed, tip.x, tip.z))
-      crown.water += dt * 2;
   }
   step(dt, field, waves) {
     if (!this.free.length) return;

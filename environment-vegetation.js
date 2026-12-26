@@ -2,6 +2,7 @@ import * as T from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { randomStream } from './environment-model.js';
 import { bed, N, CELL, sample } from './environment-coast.js';
+import { trunkIndex } from './environment-sections.js';
 import { seasons, section } from './environment-trees.js';
 
 const { sin, cos, PI } = Math;
@@ -317,9 +318,12 @@ function snags(g, t, path, color) {
     const end = cap.clone().add(radial(angle, rng(0.09, 0.52), rng(-0.15, 0.17)));
     const mid = cap.clone().lerp(end, 0.48).addScaledVector(up, 0.054);
     const dead = shoot([p, cap, mid, end], 8, r, 0, 0.085);
+    // The short dead spur and its side twig burn as one shoot.
+    if (path === t.leader) g.attach(dead, 0, 3);
     barkSweep(g, t, dead, woody, 9, root);
     g.rod([mid, mid.clone().add(radial(angle + 0.8, 0.08, 0.11)), mid.clone().add(radial(angle + 1.1, 0.15, 0.14))],
       [0.012, 0.006, 0.001], woody, 4, 0.06, true, 0.15);
+    g.joint = 0;
   }
 }
 
@@ -582,17 +586,110 @@ export function skinBranches(shader, pose, stride = 0) {
     `);
 }
 
+// A single section ID per vertex keeps close and distant geometry, picking,
+// and the shadow pass in sync. Secondary forks and twigs share the quick
+// burn of their local crown cluster, even after seasonal leaf fall.
+function bindFire(mesh, t, stump) {
+  const box = stump ? t.stump : t.trunk;
+  const { position, plant, branch } = mesh.geometry.attributes;
+  const ids = new Uint16Array(position.count);
+  const limbs = [];
+  if (!stump) {
+    for (const limb of t.limbs) limbs[limb.baseJoint] = limbs[limb.tipJoint] = limb;
+    // Extra spruce boughs attach directly to the leader. Match them to
+    // nearby foliage so selecting one does not ignite the distant tip.
+    t.rig.shoots.forEach(([parent, , end], i) => {
+      const index = t.rig.structuralCount + i;
+      if (parent) limbs[index] = limbs[parent];
+      else if (end[1] < t.trunk.half.y - 0.35) {
+        const p = v().fromArray(end);
+        limbs[index] = t.limbs.reduce((a, b) =>
+          a.end.distanceToSquared(p) < b.end.distanceToSquared(p) ? a : b
+        );
+      }
+    });
+  }
+  const split = box.sections.length;
+  for (let i = 0; i < ids.length; i++) {
+    const joint = branch.getX(i);
+    const limb = limbs[joint];
+    const thin = joint >= t.rig.structuralCount || plant.getY(i) > 0.5;
+    ids[i] = thin
+      ? split + (limb?.leaves.index ?? t.crown.sections.length - 1)
+      : (limb?.wood.index ?? trunkIndex(box, position.getY(i)));
+  }
+  mesh.geometry.setAttribute('fuelIndex', new T.BufferAttribute(ids, 1));
+  // Row zero holds live fuel and one extra sample across the stump seam.
+  // Row one describes the rest-space collar where each limb meets the stem.
+  const width = split + (stump ? 0 : t.crown.sections.length) + 1;
+  const data = new Float32Array(8 * width);
+  const map = new T.DataTexture(data, width, 2, T.RGBAFormat, T.FloatType);
+  if (!stump) for (const limb of t.limbs) {
+    const start = 4 * (width + limb.wood.index);
+    limb.root.p.toArray(data, start);
+    data[start+3] = limb.root.r;
+  }
+  map.needsUpdate = true;
+  mesh.material.addEventListener('dispose', () => map.dispose());
+  let tree = t,
+    wasClean;
+  const fuel = (i) =>
+    ids[i] >= split
+      ? tree.crown.sections[ids[i] - split]
+      : (stump ? tree.stump : tree.trunk).sections[ids[i]];
+  mesh.userData.fuelAt = fuel;
+  // Raycast the bent geometry only on a click. Ignore holes in the crown.
+  mesh.getVertexPosition = (i, out) => {
+    out.fromBufferAttribute(position, i);
+    if (!stump) tree.rig.transform(branch.getX(i), out, out);
+    return out;
+  };
+  return {
+    map,
+    update(next) {
+      const trunk = stump ? next.stump : next.trunk;
+      const clean =
+        next.trunk.remaining === 1 && !next.trunk.wetness && next.crown.remaining === 1 &&
+        !next.crown.wetness && (!next.stump || (next.stump.remaining === 1 && !next.stump.wetness));
+      if (clean && wasClean && tree === next) return;
+      wasClean = clean;
+      tree = next;
+      let dirty = false;
+      const write = (s, i) => {
+        const offset = i * 4;
+        const scar = Math.fround(1 - s.remaining);
+        const heat = Math.fround(s.intensity);
+        const wet = Math.fround(s.wetness);
+        if (data[offset] === scar && data[offset+1] === heat && data[offset+2] === wet) return;
+        data[offset] = scar;
+        data[offset+1] = heat;
+        data[offset+2] = wet;
+        dirty = true;
+      };
+      trunk.sections.forEach(write);
+      const joined = tree.stump && tree.state === 'standing';
+      const across = stump ? tree.trunk.sections[0] : tree.stump?.sections.at(-1);
+      const end = stump ? trunk.sections.at(-1) : trunk.sections[0];
+      write(joined ? across : end, width-1);
+      if (!stump) tree.crown.sections.forEach((s, i) => write(s, split + i));
+      if (dirty) map.needsUpdate = true;
+    },
+  };
+}
+
 function treeMaterial(mesh, t, stump) {
   const { id } = t;
   if (!stump) t.rig.bind(mesh.geometry.userData.shoots);
+  const fire = bindFire(mesh,t,stump);
+  const wood = stump ? t.stump : t.trunk;
   const pose = branchPalette(mesh.material, stump ? 1 : t.rig.joints.length);
   mesh.geometry.computeBoundingSphere();
   if (!stump) mesh.geometry.boundingSphere.radius += 1.25;
   const uniforms = {
     season: { value: 0 },
     stemHeight: { value: stump ? t.cut / 2 : t.cut + t.trunk.half.y },
-    charAmount: { value: new T.Vector2() },
-    fireGlow: { value: new T.Vector2() },
+    fuelMap: { value: fire.map },
+    stem: { value: new T.Vector4(wood.stemCount, wood.half.y, stump ? 1 : 0, wood.sections.length) },
     fallTint: { value: rgb(autumn[t.species] || summer[t.species]) },
     barkKind: { value: t.species === 'birch' ? 1 : t.species === 'aspen' ? 2 : t.conifer ? 3 : 0 },
     fallen: { value: 0 }, heights: { value: terrain }, gridWidth: { value: N * CELL },
@@ -600,7 +697,22 @@ function treeMaterial(mesh, t, stump) {
   const shaderPatch = (shader, depth) => {
     Object.assign(shader.uniforms, uniforms);
     shader.vertexShader = `
+      ${depth ? '#define DEPTH_PASS' : ''}
       attribute vec3 plant;
+      attribute float fuelIndex;
+      uniform sampler2D fuelMap;
+      uniform vec4 stem;
+      vec3 stemState(float y) {
+        float count = stem.x;
+        float t = clamp((y/stem.y*.5+.5)*count,0.,count)-.5;
+        int pad = textureSize(fuelMap,0).x-1;
+        int a = int(floor(t)), b = a+1;
+        if (a<0) a = stem.z>.5 ? 0 : pad;
+        if (b>=int(count)) b = stem.z>.5 ? pad : int(count)-1;
+        return mix(texelFetch(fuelMap,ivec2(a,0),0).rgb,
+                   texelFetch(fuelMap,ivec2(b,0),0).rgb,fract(t));
+      }
+      varying vec3 fuelState;
       uniform float season,fallen,gridWidth,stemHeight;
       uniform sampler2D heights;
       uniform vec3 fallTint;
@@ -610,6 +722,21 @@ function treeMaterial(mesh, t, stump) {
       varying float facingUp;
       ` + shader.vertexShader.replace('#include <begin_vertex>', `
       #include <begin_vertex>
+      bool thin = fuelIndex >= stem.w;
+      #ifdef DEPTH_PASS
+      fuelState = thin ? texelFetch(fuelMap,ivec2(int(fuelIndex),0),0).rgb : vec3(0.);
+      #else
+      if (fuelIndex < stem.x) {
+        fuelState = stemState(position.y);
+      } else {
+        fuelState = texelFetch(fuelMap,ivec2(int(fuelIndex),0),0).rgb;
+        if (!thin) {
+          vec4 collar = texelFetch(fuelMap,ivec2(int(fuelIndex),1),0);
+          float gap = distance(position,collar.xyz)-collar.w;
+          if (gap < .32) fuelState = mix(stemState(position.y),fuelState,smoothstep(.0,.32,gap));
+        }
+      }
+      #endif
       twig = vec4(uv, plant.yz);
       localWood = position + vec3(0.,stemHeight,0.);
       pigment = vec3(1.);
@@ -629,6 +756,12 @@ function treeMaterial(mesh, t, stump) {
         shift.xz = contact*.14 * normalize(world.xz-modelMatrix[3].xz+vec2(.0001));
         transformed += shift * mat3(modelMatrix);
       }
+      // Keep every leaf and twig opaque until the fire covers it. The
+      // shadow pass removes exactly the same geometry on the same tick.
+      if (thin) {
+        if (fuelState.x >= 1.) transformed = vec3(0.);
+        fuelState.x = 0.;
+      }
       `);
     skinBranches(shader, pose);
     if (depth) return;
@@ -638,7 +771,7 @@ function treeMaterial(mesh, t, stump) {
       varying vec3 pigment;
       varying float facingUp;
       uniform float season, barkKind;
-      uniform vec2 charAmount, fireGlow;
+      varying vec3 fuelState;
       float speck(vec2 p) {
         vec3 h = fract(vec3(p.xyx)*vec3(.1031,.103,.0973));
         h += dot(h,h.yzx+33.33);
@@ -692,24 +825,30 @@ function treeMaterial(mesh, t, stump) {
           diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.155,.146,.11),weathering*.31);
         }
         diffuseColor.rgb *= .83+.34*fleck;
-        if (fireGlow.x > 0.) {
-          float coals = (split*1.6 + groove*.6) * smoothstep(.34,.78,patina);
-          totalEmissiveRadiance += fireGlow.x * vec3(1.,.112,.004) * (.075 + coals*1.7);
-        }
+        // Use the same ridges and clefts as the bark normal. Only the
+        // transition zone shifts: intact and exhausted fuel stay stable.
+        float ridge = clamp(relief*190. + .43*(patina-.5),-.7,.7);
+        float wet = smoothstep(.01,.94,fuelState.z*(1.-.53*ridge));
+        float burn = fuelState.x;
+        float spread = .66*ridge + .39*(patchiness-.5) - .16*wet;
+        float scar = smoothstep(.02,.84,burn + 3.2*burn*(1.-burn)*spread);
+        diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.016,.012,.01)*(.48+fleck+.32*ridge),scar);
+        diffuseColor.rgb *= mix(vec3(1.),vec3(.47,.59,.72),wet);
+        float coals = (split*1.6 + groove*.6) * smoothstep(.34,.78,patina);
+        totalEmissiveRadiance += fuelState.y*(1.-.83*wet)*vec3(1.,.112,.004)*(.075 + coals*1.7);
       } else {
         diffuseColor.rgb *= pigment * (.84 + .32*fleck);
         diffuseColor.rgb *= 1. + .17*(1.-smoothstep(.0,.055,abs(paper.x-.5)));
-        totalEmissiveRadiance += fireGlow.y * vec3(.38,.048,.002)*twig.w;
-      }
-      float burn = twig.z < .5 ? charAmount.x : charAmount.y;
-      if (burn > 0.) {
-        float charMask = smoothstep(.01,.75,burn * (.6 + mottling(localWood*4.)));
-        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.016,.012,.01)*(.48+fleck), charMask);
+        // Incandescent leaves are bright even on the shaded side of the crown.
+        totalEmissiveRadiance += fuelState.y * vec3(1.7,.74,.082)*(.64+.6*twig.w);
       }
       if(season > 1.5){
         float snow = smoothstep(.33,.86,(gl_FrontFacing ? facingUp : -facingUp)+.24*fleck);
         diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.74,.82,.86),snow*.94);
       }
+      `).replace('#include <roughnessmap_fragment>', `
+      #include <roughnessmap_fragment>
+      roughnessFactor = mix(roughnessFactor,.38,smoothstep(.0,1.,fuelState.z));
       `).replace('#include <normal_fragment_maps>', `
       #include <normal_fragment_maps>
       // Surface gradient of the bark relief. Suppress subpixel bumps on
@@ -737,8 +876,7 @@ function treeMaterial(mesh, t, stump) {
       else geo.setDrawRange(geo.userData.closeStart, Infinity);
     }
     uniforms.season.value = seasons.indexOf(sim.season);
-    uniforms.charAmount.value.set(1 - (stump ? tree.stump : tree.trunk).remaining, 1 - tree.crown.remaining);
-    uniforms.fireGlow.value.set((stump ? tree.stump : tree.trunk).intensity, tree.crown.intensity);
+    fire.update(tree);
     uniforms.fallen.value = !stump && tree.state !== 'standing' ? 1 : 0;
     if (!stump && (tree !== lastTree || sim.tick !== lastTick)) {
       tree.rig.writePalette(pose.image.data);

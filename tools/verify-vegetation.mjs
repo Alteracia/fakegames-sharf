@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { Vector3 } from 'three';
+import { Group, Vector3 } from 'three';
 import Ammo from './physics.mjs';
 import { Environment, randomStream, STEP } from '../environment-model.js';
 import { BranchRig } from '../environment-branches.js';
 import { scrub } from '../environment-undergrowth.js';
 import { grassCover } from '../environment-ground.js';
 import { section } from '../environment-trees.js';
-import { treeGeometry } from '../environment-vegetation.js';
+import { addTree, treeGeometry } from '../environment-vegetation.js';
 import { sampleWind, pose, firstContact } from '../environment-wind.js';
 import { SEA, bed, sample } from '../environment-coast.js';
 
@@ -47,16 +47,21 @@ function checkStructure(t) {
   }
 }
 
-function checkBindings(rig, g) {
+function checkBindings(rig, g, fuelAt) {
   const { plant, uv, position, branch } = g.attributes;
   assert.equal(branch.count, position.count);
-  const wood = new Set();
+  const wood = new Map();
   let twig, leaves = 0;
   for (let i = 0; i < branch.count; i++) {
     const id = branch.getX(i);
     assert.ok(id < rig.joints.length);
     if (!plant.getY(i)) {
-      wood.add(id);
+      if (fuelAt && !wood.has(id)) {
+        const fuel = fuelAt(i), shoot = id >= rig.structuralCount;
+        assert.equal(fuel.thin, shoot, 'only secondary wood burns away with the crown');
+        if (shoot) assert.ok(fuel.duration < 0.5);
+      }
+      wood.set(id, i);
       continue;
     }
     if (uv.getY(i) === 0) {
@@ -64,6 +69,7 @@ function checkBindings(rig, g) {
       leaves++;
       assert.equal(rig.joints[id].order, 4);
       assert.ok(wood.has(id), 'leaf and its supporting twig share a joint');
+      if (fuelAt) assert.equal(fuelAt(i), fuelAt(wood.get(id)), 'leaves and their twig burn together');
     }
     assert.equal(id, twig, 'all corners of a leaf move together');
   }
@@ -96,9 +102,10 @@ try {
     checkStructure(t);
     assert.ok(t.trunk.fuel && t.crown.fuel && t.wood.length);
     assert.ok(!sim.physics.bodies.has(t.crown), 'the canopy cannot prop up a fallen tree');
-    const g = treeGeometry(t);
-    t.rig.bind(g.userData.shoots);
-    checkBindings(t.rig, g);
+    const group = new Group();
+    await addTree(group, t.trunk, []);
+    const mesh = group.children[0], g = mesh.geometry;
+    checkBindings(t.rig, g, mesh.userData.fuelAt);
     assert.ok(g.attributes.position.array.every(Number.isFinite));
     assert.ok(g.attributes.normal.array.every(Number.isFinite));
     assert.ok(g.drawRange.start > 0 && g.drawRange.start === g.userData.closeStart);
@@ -112,6 +119,8 @@ try {
     }
     assert.equal(g.attributes.plant.count, g.attributes.position.count);
     assert.ok(g.index.array.every(i => i < g.attributes.position.count));
+    mesh.material.dispose();
+    mesh.customDepthMaterial.dispose();
     g.dispose();
   }
   advance(sim, 35);
@@ -174,8 +183,7 @@ try {
   b.center.set(1, SEA + 0.95, 28);
   b.rotation.setFromAxisAngle(V(0,0,1), Math.PI / 2);
   pose(b);
-  b.burning = true;
-  b.heat = 1;
+  b.sections[0].fire = 1;
   sea.physics.release(b, V(0,0,0), tree.crown);
   advance(sea, 300);
   assert.ok(!b.burning && b.wetness > 0.7);

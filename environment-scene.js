@@ -2,6 +2,7 @@ import * as T from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { randomStream } from './environment-model.js';
 import { addTree, Sprigs } from './environment-vegetation.js';
+import { streamerSites } from './environment-sections.js';
 import { fireEffects } from './environment-flames.js';
 import { landscape } from './environment-landscape.js';
 
@@ -37,13 +38,77 @@ function add(parent, obj, x = 0, y = 0, z = 0) {
 }
 const group = (parent, ...pos) => add(parent, new T.Group(), ...pos);
 
+// Tileable timber detail shared by the gate, posts and crates. Bake once
+// so the surface colour and burn front can use the same fibres at any zoom.
+function timberTexture() {
+  const size = 256, data = new Uint8Array(size * size * 4);
+  const rand = randomStream(6831);
+  const field = Float32Array.from({ length: size * size }, () => rand(-1, 1));
+  const fade = t => t * t * (3 - 2 * t);
+  function noise(x, y, w, h) {
+    const u = x * w, v = y * h, i = Math.floor(u), j = Math.floor(v);
+    const fx = fade(u - i), fy = fade(v - j);
+    const a = i & (w - 1), b = (i + 1) & (w - 1);
+    const c = (j & (h - 1)) * size, d = ((j + 1) & (h - 1)) * size;
+    return (field[c+a]*(1-fx) + field[c+b]*fx)*(1-fy) + (field[d+a]*(1-fx) + field[d+b]*fx)*fy;
+  }
+  for (let i = 0; i < size * size; i++) {
+    const x = (i % size) / size, y = Math.floor(i / size) / size;
+    const sweep = noise(x,y,4,4), drift = noise(x+.35,y+.72,8,4);
+    // Compress the growth rings around a pair of small knots.
+    const dx = x - (y < .5 ? .32 : .73), dy = (y % .5 - .25) * 1.65;
+    const knot = Math.exp(-110 * (dx*dx + dy*dy));
+    const u = x + dx*knot + .061*sweep + .012*drift + .004*noise(x,y,32,8);
+    const rings = Math.sin(2*PI*(u*32 + .75*noise(u,y,8,4)));
+    const fibre = noise(u,y,128,16);
+    data[4*i] = 129 + 30*rings + 54*fibre + 35*noise(u,y,32,4) - 9*knot;
+    data[4*i+1] = 128 + 80*noise(u,y,64,4) + 47*fibre;
+    data[4*i+2] = 128 + 127*sweep;
+    data[4*i+3] = 128 + 127*drift;
+  }
+  const map = new T.DataTexture(data, size, size);
+  map.wrapS = map.wrapT = T.RepeatWrapping;
+  map.generateMipmaps = true;
+  map.minFilter = T.LinearMipmapLinearFilter;
+  map.magFilter = T.LinearFilter;
+  map.needsUpdate = true;
+  return map;
+}
+
+const timber = timberTexture();
+
+function damageMap(surface, { x, y, z }) {
+  // One RGBA8 texel per section. The GPU interpolates all three axes,
+  // including across the depth of a crate, without sampling unrelated rows.
+  const map = new T.Data3DTexture(new Uint8Array(4*x*y*z), x, y, z);
+  map.minFilter = map.magFilter = T.LinearFilter;
+  map.needsUpdate = true;
+  surface.userData.burn = map;
+  surface.addEventListener('dispose', () => map.dispose());
+  return map;
+}
+
 // Bake the many small blocks, braces, branches and faceted leaves into a
 // single vertex-coloured mesh per moving part. Material changes stay local.
-function bake(parent) {
+function bake(parent, b) {
   const shapes = [];
   for (const item of parent.children) {
     item.updateMatrix();
     const geo = item.geometry.index ? item.geometry.toNonIndexed() : item.geometry;
+    if (b.layout) {
+      // Preserve the long axis of each board before merging angled braces.
+      const p = geo.attributes.position;
+      const uv = new T.BufferAttribute(new Float32Array(2*p.count), 2);
+      const shape = item.geometry.parameters;
+      const horizontal = shape.width > shape.height;
+      for (let i=0; i<p.count; i++) {
+        const across = horizontal ? p.getY(i) : p.getX(i);
+        const along = horizontal ? p.getX(i) : p.getY(i);
+        uv.setXY(i, (across + .79*p.getZ(i)) * 1.28 + shapes.length*.371,
+          along*.47 + shapes.length*.639);
+      }
+      geo.setAttribute('boardUV',uv);
+    }
     geo.applyMatrix4(item.matrix);
     geo.deleteAttribute('uv');
     const arr = new Float32Array(geo.attributes.position.count * 3);
@@ -56,25 +121,58 @@ function bake(parent) {
   }
   parent.clear();
   const surface = mat(0xffffff, { vertexColors: true });
-  surface.userData.burn = { value: 0 };
-  surface.onBeforeCompile = shader => {
-    shader.uniforms.burn = surface.userData.burn;
-    shader.vertexShader = 'attribute float wood; varying vec4 grainPos;\n' + shader.vertexShader.replace(
-      '#include <begin_vertex>', '#include <begin_vertex>\ngrainPos = vec4(position,wood);');
-    shader.fragmentShader = 'uniform float burn; varying vec4 grainPos;\n' + shader.fragmentShader.replace(
-      '#include <color_fragment>', `
-      #include <color_fragment>
-      if (burn > 0.) {
-        vec3 p = grainPos.xyz;
-        float grain = sin(p.y*48. + sin(p.z*31.+p.x*5.)) * sin((p.x+p.z)*23.-p.y*7.);
-        float scorch = smoothstep(.015,.68,burn*(1. + .35*grain - .27*p.y)) * grainPos.w;
-        diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.017,.013,.012)*(.95+.48*grain),scorch);
-      }
-      `);
-  };
   add(parent, mesh(mergeGeometries(shapes), surface));
+  if (!b.layout) return surface;
+
+  const map = damageMap(surface, b.layout);
+  surface.onBeforeCompile = shader => {
+    shader.uniforms.damage = { value: map };
+    shader.uniforms.timber = { value: timber };
+    shader.uniforms.halfSize = { value: b.half };
+    shader.vertexShader = `
+      attribute float wood;
+      attribute vec2 boardUV;
+      varying vec4 grainPos;
+      varying vec2 grainUV;
+    ` + shader.vertexShader.replace('#include <begin_vertex>', `
+      #include <begin_vertex>
+      grainPos = vec4(position,wood);
+      grainUV = boardUV;
+    `);
+    shader.fragmentShader = `
+      uniform highp sampler3D damage;
+      uniform sampler2D timber;
+      uniform vec3 halfSize;
+      varying vec4 grainPos;
+      varying vec2 grainUV;
+    ` + shader.fragmentShader.replace('#include <color_fragment>', `
+      #include <color_fragment>
+      vec3 p = grainPos.xyz;
+      vec4 grain = texture2D(timber,grainUV) - .5;
+      // Use object space for the broad front so it continues across joins.
+      // Fine deviations and sheltered grooves follow the individual board.
+      vec2 warp = texture2D(timber,(p.xy + p.z*vec2(.73,.41))*.76).ba - .5;
+      vec3 shift = vec3(warp,warp.x-warp.y)*.27 + grain.g*vec3(.058,.093,.052);
+      vec3 state = texture(damage,.5 + .5*(p+shift)/halfSize).rgb;
+      float ridge = grain.r*.74 + grain.g*.55;
+      float moisture = smoothstep(.015,.93,state.b * (1.-.45*ridge));
+      float exposure = ridge*.91 + warp.y*.34 - moisture*.13;
+      float amount = state.r + state.r*(1.-state.r)*3.1*exposure;
+      float charred = smoothstep(.035,.84,amount) * grainPos.w;
+      diffuseColor.rgb *= 1. + grainPos.w*(grain.r*.43+grain.g*.19);
+      vec3 charcoal = vec3(.034,.028,.025)*(.93+1.23*ridge+.39*warp.y);
+      diffuseColor.rgb = mix(diffuseColor.rgb,charcoal,charred);
+      diffuseColor.rgb *= mix(vec3(1.),vec3(.43,.64,.86),moisture);
+      float heat = state.g*2.5 * (1.-.85*moisture) * grainPos.w;
+      totalEmissiveRadiance += vec3(.37,.048,.003)*heat*(.82+ridge);
+    `).replace('#include <roughnessmap_fragment>', `
+      #include <roughnessmap_fragment>
+      roughnessFactor = mix(roughnessFactor,.32,moisture);
+    `);
+  };
   return surface;
 }
+
 function makeWall(g, b, rng) {
   const h = b.height,
     w = b.half.x * 2;
@@ -170,7 +268,7 @@ function makeFountain(g) {
     ).rotation.y = a;
   }
 }
-function makeCloth(g) {
+function makeCloth(g, b) {
   for (const x of [-1.26, 1.26]) {
     add(g, cylinder(0.048, 0.076, 3, materials.wood), x, -0.51, 0);
     add(g, cylinder(0.08, 0.069, 0.18, materials.brass), x, 0.93, 0);
@@ -204,29 +302,42 @@ function makeCloth(g) {
   const map = new T.CanvasTexture(c);
   map.colorSpace = T.SRGBColorSpace;
   const flag = add(g, mesh(geo, mat(0xffffff, { side: T.DoubleSide, map, flatShading: false })));
-  const attr = geo.attributes.position,
-    rest = attr.array.slice();
+  const attr = geo.attributes.position;
+  const damage = damageMap(flag.material, b.layout);
+  flag.material.onBeforeCompile = shader => {
+    shader.uniforms.damage = { value: damage };
+    shader.fragmentShader = 'uniform highp sampler3D damage;\n' + shader.fragmentShader.replace(
+      '#include <color_fragment>', `
+      #include <color_fragment>
+      vec3 state = texture(damage,vec3(vMapUv,.5)).rgb;
+      float fray = state.r * (1.-.26*diffuseColor.g);
+      diffuseColor.rgb *= (1.-.6*state.b)*mix(vec3(1.),vec3(.11,.028,.012),smoothstep(.0,.94,fray));
+      totalEmissiveRadiance += vec3(3.2,.43,.018)*fray*state.g;
+      `);
+  };
+  flag.frustumCulled = false;
   return {
     surface: flag.material,
     update(sim) {
-      const flow = sim.cloth.bend,
-        t = sim.time;
-      const speed = Math.min(1, flow.length() * 1.7);
+      const cloth = sim.cloth;
+      flag.visible = cloth.remaining > 0;
+      const { vertices, triangles } = sim.fireSections.banner;
+      let count = 0;
       for (let i = 0; i < attr.count; i++) {
-        const x = rest[i * 3],
-          y = rest[i * 3 + 1],
-          f = (0.71 - y) / 1.42;
-        const ripples = sin(t * 6 - x * 4 - f * 5) * 0.11 + sin(f * 10 + t * 3 + x * 6) * 0.06;
-        const dz = (flow.z + speed * ripples) * f;
-        attr.setXYZ(
-          i,
-          x + flow.x * f * 0.51,
-          y + f * (0.36 * flow.lengthSq() + ripples * speed * 0.38),
-          dz + 0.036 * sin(x * 14)
-        );
+        const point = vertices[i];
+        attr.setXYZ(i, point.x, point.y, point.z);
       }
-      attr.needsUpdate = true;
+      for (const { i, j, k, threshold, s } of triangles) {
+        if (s.remaining <= threshold) continue;
+        geo.index.array[count++] = i;
+        geo.index.array[count++] = j;
+        geo.index.array[count++] = k;
+      }
+      geo.index.array.fill(0, count);
+      geo.setDrawRange(0, count);
+      attr.needsUpdate = geo.index.needsUpdate = true;
       geo.computeVertexNormals();
+      geo.computeBoundingSphere();
     },
   };
 }
@@ -249,7 +360,7 @@ function makeChime(g) {
   const clapper = group(g, 0, 0.81, 0);
   add(clapper, cylinder(0.012, 0.012, 1.58, materials.rope, 6), 0, -0.79, 0);
   add(clapper, sphere(0.12, materials.wood, 1), 0, -0.73, 0);
-  add(clapper, box(0.22, 0.4, 0.035, materials.fabric), 0, -1.69, 0);
+  const sail = add(clapper, box(0.22, 0.4, 0.035, materials.fabric), 0, -1.69, 0);
   const down = v(0, -1, 0);
   function swing(g, s) {
     g.quaternion.setFromUnitVectors(
@@ -257,7 +368,8 @@ function makeChime(g) {
       v(s.x, -Math.sqrt(Math.max(0.01, 1 - s.x * s.x - s.z * s.z)), s.z).normalize()
     );
   }
-  return ({ chime, time }) => {
+  return ({ chime, fireSections, time }) => {
+    sail.visible = fireSections.sail.remaining>0;
     swing(clapper, chime);
     chime.tubes.forEach((tube, i) => {
       swing(tubes[i], tube);
@@ -295,7 +407,10 @@ function makeParticles(scene) {
       if (p.type === 'water') {
         temp.quaternion.setFromUnitVectors(up, temp.scale.copy(p.vel).normalize());
         temp.scale.set(0.74, 1 + p.vel.length() * 0.15, 0.74);
-      } else batch.setColorAt(batch.count, tint.setHex(p.owner.owner.species === 'oak' ? 0xd46728 : 0xffbe38));
+      } else {
+        if (p.flare) temp.scale.setScalar(Math.sqrt(p.flare/.36));
+        batch.setColorAt(batch.count,tint.setHex(p.flare ? 0xffdc71 : p.owner.owner.species==='oak'?0xd46728:0xffbe38));
+      }
       temp.updateMatrix();
       batch.setMatrixAt(batch.count++, temp.matrix);
     }
@@ -378,13 +493,7 @@ function windOverlay(scene) {
 function streamers(scene) {
   const ribbons = [];
   const pole = mat(0x674328);
-  for (const [x, z] of [
-    [-2, -0.55],
-    [-2, -2.95],
-    [-5.3, -3.18],
-    [-5.3, -1.8],
-    [-1.95, 1.37],
-  ]) {
+  for (const [x,z] of streamerSites) {
     add(scene, cylinder(0.015, 0.023, 1.72, pole, 6), x, 0.86, z);
     add(scene, sphere(0.048, materials.brass), x, 1.72, z);
     for (const y of [0.5, 1.6]) {
@@ -401,7 +510,9 @@ function streamers(scene) {
     }
   }
   return (sim) => {
-    for (const ribbon of ribbons) {
+    for (const [i,ribbon] of ribbons.entries()) {
+      ribbon.visible = sim.fireSections.ribbons[i].remaining>0;
+      if (!ribbon.visible) continue;
       const flow = sim.local(ribbon.position);
       const n = flow.length();
       const direction = flow.divideScalar(n || 1).multiplyScalar(Math.min(1, n / 3));
@@ -466,7 +577,7 @@ export async function createScene(model, models = {}) {
   const overlay = windOverlay(scene),
     particles = makeParticles(scene),
     ribbons = streamers(scene);
-  const picks = [],
+  const picks = [], clickTargets = [],
     parts = [],
     updates = [];
   const pickMaterial = new T.MeshBasicMaterial({ visible: false });
@@ -493,7 +604,7 @@ export async function createScene(model, models = {}) {
     } else if (id === 'Rock') add(g, sphere(0.35, materials.stone)).scale.set(1, 0.72, 0.92);
     else if (id.endsWith('crate')) makeCrate(g);
     else if (id === 'Banner') {
-      const cloth = makeCloth(g);
+      const cloth = makeCloth(g, b);
       surface = cloth.surface;
       updates.push(cloth.update);
     } else {
@@ -503,7 +614,7 @@ export async function createScene(model, models = {}) {
       if (id !== 'Chime post')
         add(g, cylinder(0.03, 0.175, 0.184, materials.brass, 4), 0, b.height / 2, 0).rotation.y = PI / 4;
     }
-    surface ??= bake(g);
+    surface ??= bake(g,b);
     g.userData.id = b.stumpFor?.id ?? id;
     if (b.owner) {
       // Reuse the curved trunk and fork proxies even when a gust puts
@@ -513,17 +624,20 @@ export async function createScene(model, models = {}) {
         const proxy = box(2 * half.x, 2 * half.y, 2 * half.z, pickMaterial);
         proxy.castShadow = proxy.receiveShadow = false;
         proxy.userData.id = b.owner.id;
+        if (b.soft) proxy.userData.crown = b.id;
         add(g, proxy);
         if (offset) proxy.position.copy(offset);
         if (orientation) proxy.quaternion.copy(orientation);
         picks.push(proxy);
       }
     } else picks.push(g);
+    if (!b.soft) clickTargets.push(b.owner ? g.children[0] : g);
     parts.push({ id, g, surface });
   }
   const chime = group(scene, ...model.chime.center.toArray());
   chime.userData.id = 'Chime';
   picks.push(chime);
+  clickTargets.push(chime);
   updates.push(makeChime(chime));
   const wet = new T.Color(0x779bb3),
     hot = new T.Color(0xfa6332);
@@ -533,14 +647,29 @@ export async function createScene(model, models = {}) {
       const { g, surface } = part;
       g.position.copy(b.center);
       g.quaternion.copy(b.rotation);
-      surface.color
-        .setHex(0xffffff)
-        .lerp(wet, Math.min(0.94, b.wetness * 1.3))
-        .lerp(hot, Math.min(0.5, b.heat * 0.4));
-      surface.roughness = 0.86 - 0.62 * b.wetness;
-      surface.emissive.setHex(0x0e3344).multiplyScalar(b.wetness * 0.68);
-      if (surface.userData.burn) surface.userData.burn.value = b.fuel ? 1 - b.remaining : 0;
-      if (b === sim.cloth) surface.color.multiplyScalar(1 - .93*(1 - b.remaining));
+      if (!b.sections) {
+        surface.color
+          .setHex(0xffffff)
+          .lerp(wet, Math.min(0.94, b.wetness * 1.3))
+          .lerp(hot, Math.min(0.5, b.heat * 0.4));
+        surface.roughness = 0.86 - 0.62 * b.wetness;
+        surface.emissive.setHex(0x0e3344).multiplyScalar(b.wetness * 0.68);
+      } else if (surface.userData.burn) {
+        const map = surface.userData.burn, data = map.image.data;
+        let dirty = false;
+        for (const s of b.sections) {
+          const i = 4 * s.index;
+          const scar = Math.round(255 * (1 - s.remaining));
+          const heat = Math.min(255, Math.round(102 * s.intensity));
+          const damp = Math.round(255 * s.wetness);
+          if (data[i] === scar && data[i+1] === heat && data[i+2] === damp) continue;
+          data[i] = scar;
+          data[i+1] = heat;
+          data[i+2] = damp;
+          dirty = true;
+        }
+        if (dirty) map.needsUpdate = true;
+      }
     }
     flames(sim, camera, low);
     const aerial = camera.position.y > 9;
@@ -550,5 +679,5 @@ export async function createScene(model, models = {}) {
     ribbons(sim);
     overlay(sim, debug, height);
   }
-  return { scene, picks, draw, setLighting };
+  return { scene, picks, clickTargets, draw, setLighting };
 }

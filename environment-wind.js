@@ -214,8 +214,9 @@ export function stepChime(chime, flow, dt, time) {
   // Limit swing in high winds so the hanging tubes stay below the cap.
   const scale = 1 / Math.max(1, flow.length() / 20);
   flow = flow.clone().multiplyScalar(scale);
-  chime.vx += (flow.x * 0.09 - chime.x * 3.1 - chime.vx * 0.9) * dt;
-  chime.vz += (flow.z * 0.09 - chime.z * 3.1 - chime.vz * 0.9) * dt;
+  const drag = .018 + .072 * (chime.sail ?? 1);
+  chime.vx += (flow.x * drag - chime.x * 3.1 - chime.vx * 0.9) * dt;
+  chime.vz += (flow.z * drag - chime.z * 3.1 - chime.vz * 0.9) * dt;
   chime.x += chime.vx * dt;
   chime.z += chime.vz * dt;
   for (let i = 0; i < chime.tubes.length; i++) {

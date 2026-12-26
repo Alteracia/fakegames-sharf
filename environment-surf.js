@@ -1,5 +1,6 @@
 import { MathUtils, Vector3 } from 'three';
 import { SEA, N, CELL, HALF, coord, bed, beach, sample } from './environment-coast.js';
+import { sectionAt } from './environment-sections.js';
 import { firstContact, intersect } from './environment-wind.js';
 
 const { sin, cos, exp, PI, hypot, min, max } = Math;
@@ -354,7 +355,8 @@ export class Surf {
       if (sample(waves.previous, x, z) >= level || (this.lastHit.get(box) ?? -1) > sim.time) continue;
       this.lastHit.set(box, sim.time + 0.5);
       this.burst(x, h, z, dx, dz, 0.65, 0.45, min(1, waves.breeze.length() / 40), box);
-      box.water += 0.075;
+      const wet = box.sections ? sectionAt(box,origin.set(x,h,z)) : box;
+      wet.water += .075;
       const i = Math.round((z + HALF) / CELL) * N + Math.round((x + HALF) / CELL);
       this.foam[i] = 1;
     }
@@ -567,7 +569,7 @@ export class Surf {
       vel.y -= dt * 9.81;
       pos.addScaledVector(vel, dt);
       d.age += dt;
-      const contact = firstContact(prev, pos, sim.grid?.along(prev, pos) ?? sim.solids, null);
+      const contact = sim.contact ? sim.contact(prev,pos,null) : firstContact(prev, pos, sim.grid?.along(prev, pos) ?? sim.solids, null);
       if (contact) pos.lerpVectors(prev, pos, contact.time);
       // Check the path up to the nearest solid. In a strong gust a drop
       // can cross more than a grid cell on the way to that object.
@@ -591,7 +593,8 @@ export class Surf {
         // Lip fragments divide the water in a strip of the sheet. Use their
         // relative volumes so finer breakup doesn't multiply the wetting.
         const water = fine ? 0.018 : 0.075;
-        contact.hit.water += d.fromLip ? water * (d.size / 0.125) ** 3 : water;
+        const target = contact.section ?? contact.hit;
+        target.water += d.fromLip ? water * (d.size / 0.125) ** 3 : water;
       }
       if (landed || contact || d.age > 1.8) {
         if (d.fromLip) this.lipDrops--;

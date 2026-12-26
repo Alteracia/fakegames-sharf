@@ -137,16 +137,17 @@ function exercise(hz) {
             break;
           case 600:
             assert.ok(
-              sim.crates.every((s) => s.wetness > 0.4 && !s.burning),
-              'spray extinguishes both crates'
+              sim.crates.every(b => b.sections.some(s => s.wetness >= .08 && !s.burning && s.remaining < 1)
+                && b.sections.some(s => s.burning && s.wetness < .08)),
+              'spray extinguishes the wet side of both crates while dry sections keep burning'
             );
             assert.ok(sim.gate.theta > 0.25, 'moderate wind opens the gate');
             sim.wind.bearing = 90;
             break;
           case 960:
             assert.ok(
-              sim.crates.every((s) => s.burning),
-              'both crates can dry and burn again'
+              sim.crates.every(b => b.sections.every(s => s.burning)),
+              'the extinguished sections of both crates can dry and burn again'
             );
             sim.wind.bearing = 180;
             break;

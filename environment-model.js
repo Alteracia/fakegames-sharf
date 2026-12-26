@@ -6,6 +6,8 @@ import { Surf } from './environment-surf.js';
 import { groundHeight, bed, sample } from './environment-coast.js';
 import { randomStream } from './environment-field.js';
 import { thermal, exchange, GrassFire } from './environment-fire.js';
+import { FireSections, sectionAt, deposit } from './environment-sections.js';
+import { Smoke } from './environment-smoke.js';
 export { randomStream, thermal, exchange };
 
 const v = (x = 0, y = 0, z = 0) => new Vector3(x, y, z);
@@ -50,9 +52,9 @@ export class Environment {
     this.trees = plantTrees(make, randomStream);
     for (const tree of this.trees) {
       tree.trunk.duration = 46 + tree.height * 3;
-      tree.crown.duration = 18;
+      tree.crown.duration = 0.24;
     }
-    this.grassFire = new GrassFire();
+    this.grassFire = new GrassFire(this.trees);
     this.shrubs = [];
     this.season = seasons[0];
     this.leafRandom = randomStream(863);
@@ -85,8 +87,10 @@ export class Environment {
       shoreProp('Pier post', -7.57, 17.1, 0.29, 1.21),
       shoreProp('Mooring', -4.55, 19.22, 0.31, 0.94),
     ];
-    this.physics = new DebrisWorld(Ammo, this.solids);
     this.grid = new ObstacleGrid(this.solids);
+    this.fireSections = new FireSections(this);
+    this.smoke = new Smoke();
+    this.physics = new DebrisWorld(Ammo, this.solids);
     this.forces = (box) => this.local(box.center, box.owner || box);
   }
   setSeason(season) {
@@ -94,19 +98,19 @@ export class Environment {
     this.season = season;
     this.grassFire.setAutumn(season === 'Autumn');
     if (season !== 'Autumn') {
-      this.particles = this.particles.filter(p => !p.fromGrass);
+      this.particles = this.particles.filter((p) => !p.fromGrass);
       this.leaves.length = 0;
       for (const tree of this.trees) tree.leaves = 0;
     }
   }
   fallenObstacles() {
-    return this.trees.filter(t => t.state !== 'standing').flatMap(t => t.wood);
+    return this.trees.filter((t) => t.state !== 'standing').flatMap((t) => t.wood);
   }
   woodSurfaceAt(x, z, ceiling, low) {
     return woodSurface(this.trees, x, z, ceiling, low);
   }
   local(point, ignore = null, out) {
-    const candidates = this.moving ? this.solids : this.grid.at(point)?.wind ?? [];
+    const candidates = this.moving ? this.solids : (this.grid.at(point)?.wind ?? []);
     return sampleWind(point, this.wind.velocity, candidates, ignore, out);
   }
   emit(type, box, details = {}) {
@@ -126,7 +130,7 @@ export class Environment {
       life,
       maxLife: life,
       owner,
-      power: type === 'fire' ? owner?.intensity ?? 1 : 0,
+      power: type === 'fire' ? (owner?.intensity ?? 1) : 0,
       fromGrass,
       ember: type === 'fire' && (fromGrass || spin < 1.1),
       spin,
@@ -192,13 +196,16 @@ export class Environment {
     crown.rotation.copy(trunk.rotation);
     pose(crown);
     this.physics.follow(trunk);
-    if (!tree.conifer && this.season === 'Autumn')
-      tree.leaves += Math.max(0, speed - 8) * STEP * 1.4;
+    if (!tree.conifer && this.season === 'Autumn') tree.leaves += Math.max(0, speed - 8) * STEP * 1.4;
     while (tree.leaves >= 1) {
       tree.leaves--;
       const r = this.leafRandom;
       const limb = tree.limbs[Math.floor(r() * tree.limbs.length)];
-      const pos = tree.rig.transform(limb.tipJoint, limb.end, v()).applyQuaternion(trunk.rotation).add(trunk.center);
+      if (!limb.leaves.remaining) continue;
+      const pos = tree.rig
+        .transform(limb.tipJoint, limb.end, v())
+        .applyQuaternion(trunk.rotation)
+        .add(trunk.center);
       this.particle(
         'leaf',
         pos,
@@ -212,7 +219,7 @@ export class Environment {
     }
     // Meadow specimens retain their thresholds. Sturdier trees survive
     // moderate gusts so the island does not lose its whole forest at once.
-    const limit = tree.old ? 28 : tree.id === 'Oak' || tree.id === 'Shore pine' ? 35 : 40 + tree.seed % 19;
+    const limit = tree.old ? 28 : tree.id === 'Oak' || tree.id === 'Shore pine' ? 35 : 40 + (tree.seed % 19);
     tree.load = Math.max(0, tree.load + (speed ** 2 - limit ** 2) * STEP);
     if (tree.load > (tree.old ? 160 : 325)) {
       tree.state = tree.cut ? 'snapped' : 'uprooted';
@@ -225,6 +232,7 @@ export class Environment {
     const target = this.local(cloth.center).multiplyScalar(0.045).clampLength(0, 1.25);
     cloth.velocity.addScaledVector(target.sub(cloth.bend), 36 * STEP).multiplyScalar(0.9);
     cloth.bend.addScaledVector(cloth.velocity, STEP);
+    this.chime.sail = this.fireSections.sail.remaining;
     const flow = this.local(this.chime.center);
     // A broad sail wanders across the flow, transferring motion to several tubes.
     const sway = 0.72 * Math.sin(this.time * 3.1) + 0.21 * Math.sin(this.time * 5.7);
@@ -234,13 +242,18 @@ export class Environment {
       this.emit('strike', { id: 'Chime' }, strike);
     }
   }
+  contact(a, b, owner) {
+    const result = this.fireSections.contact(a, b, owner, firstContact(a, b, this.grid.along(a, b), owner));
+    if (result?.hit.sections && !result.section)
+      result.section = sectionAt(result.hit, a.clone().lerp(b, result.time));
+    return result;
+  }
   flamePoint(box) {
-    if (box.owner && !box.soft) {
-      const path = box.owner.leader;
-      return path[(path.length - 1) / 2].p.clone().applyQuaternion(box.rotation).add(box.center);
+    if (box.sections) {
+      const burning = box.sections.filter((s) => s.burning);
+      if (burning.length) return burning[(this.tick >> 1) % burning.length].pos.clone();
     }
-    // Flames rise from the fuel bed or from the sides of burning objects.
-    const exposed = box === this.camp || box === this.brazier ? 0.5 : box === this.gate ? 0.17 : 0.015;
+    const exposed = box === this.camp || box === this.brazier ? 0.5 : 0;
     return box.center.clone().addScaledVector(up, box.height * exposed);
   }
   updateParticles() {
@@ -251,10 +264,20 @@ export class Environment {
     }
     if (this.tick % 2 === 0)
       for (const box of this.solids)
-        if (box.burning) {
+        if (box.burning && !box.sections) {
           const pos = this.flamePoint(box).add(v(r(-0.18, 0.18), r(0, 0.15), r(-0.18, 0.18)));
           this.particle('fire', pos, v(r(-0.4, 0.4), r(0.35, 1.25), r(-0.4, 0.4)), r(0.52, 1.04), box);
         }
+    for (const s of this.fireSections.active) {
+      if ((this.tick + s.index) % 6 || this.particles.length >= 440) continue;
+      this.particle(
+        'fire',
+        (s.ignition?.point ?? s.pos).clone(),
+        v(r(-0.35, 0.35), r(0.38, 1.3), r(-0.35, 0.35)),
+        r(0.52, 1.04),
+        s.box
+      );
+    }
     // Occasional lofted grass embers can cross a gap. Stagger launches
     // across the front and preserve capacity for larger fires and water.
     for (const cell of this.grassFire.burning) {
@@ -265,16 +288,14 @@ export class Environment {
     this.moveParticles(this.particles);
     this.moveParticles(this.leaves);
     this.grassFire.step(this, STEP);
-    // At a fracture seam heat conducts both ways until the trunk snaps.
-    for (const { stump, trunk, state } of this.trees) {
-      if (!stump || state !== 'standing') continue;
-      stump.fire += trunk.intensity * STEP * 0.6;
-      trunk.fire += stump.intensity * STEP * 0.6;
-    }
+    this.fireSections.step(STEP);
     for (const box of this.solids) {
+      if (box.sections) continue;
       const before = box.wetness;
-      const speed = box.fuel && (box.burning || box.heat + box.fire >= 0.8)
-        ? this.local(this.flamePoint(box), box.owner || box).length() : 0;
+      const speed =
+        box.fuel && (box.burning || box.heat + box.fire >= 0.8)
+          ? this.local(this.flamePoint(box), box.owner || box).length()
+          : 0;
       const change = exchange(box, STEP, speed);
       if (change) this.emit(change, box);
       if (before < 0.24 && box.wetness >= 0.24) this.emit('wet', box);
@@ -285,12 +306,20 @@ export class Environment {
     for (let i = pool.length - 1; i >= 0; i--) {
       const p = pool[i],
         { pos, vel, type, owner } = p;
+      if (type === 'leaf') {
+        this.fireSections.leafContact(p, STEP);
+        if (p.life <= 0) {
+          pool.splice(i, 1);
+          continue;
+        }
+      }
       if (p.falling) {
         vel.y = Math.max(-1.6, vel.y - 2.7 * STEP);
         pos.y += vel.y * STEP;
         p.spin += 2 * STEP;
         p.life -= STEP;
-        if (p.life <= 0 || pos.y <= Math.max(sample(bed, pos.x, pos.z), this.surf.waves.at(pos.x, pos.z))) pool.splice(i, 1);
+        if (p.life <= 0 || pos.y <= Math.max(sample(bed, pos.x, pos.z), this.surf.waves.at(pos.x, pos.z)))
+          pool.splice(i, 1);
         continue;
       }
       p.prev.copy(pos);
@@ -302,20 +331,27 @@ export class Environment {
       vel.x += (flow.x * drag - vel.x) * STEP * follow;
       vel.z += (flow.z * drag - vel.z) * STEP * follow;
       // Some hot fragments fall out of the plume and can land downwind.
-      vel.y += (flow.y * drag * follow +
-        (water ? -9.81 : leaf ? -1.5 - vel.y * 1.35 : p.ember ? -5.8 : 1.35 - vel.y * 0.9)) * STEP;
+      vel.y +=
+        (flow.y * drag * follow +
+          (water ? -9.81 : leaf ? -1.5 - vel.y * 1.35 : p.ember ? -5.8 : 1.35 - vel.y * 0.9)) *
+        STEP;
       pos.addScaledVector(vel, STEP);
       p.life -= STEP;
       if (leaf) p.spin += STEP * 6;
       // A detached leaf can emerge from a permeable canopy, but must
       // still collide with surfaces on the far side.
-      const contact = firstContact(p.prev, pos, this.grid.along(p.prev, pos), owner);
+      const contact = this.contact(p.prev, pos, owner);
       if (contact) {
         const { hit, time } = contact;
         pos.lerpVectors(p.prev, pos, time);
-        if (water) hit.water += 0.075;
-        if (type === 'fire') hit.fire += 0.076 * p.power;
-        if (leaf && pos.y < hit.center.y + hit.height / 2 - 0.02) {
+        const target = contact.section ?? hit;
+        if (water) deposit(target, 0, 0.075);
+        if (type === 'fire') deposit(target, 0.076 * p.power);
+        if (leaf && p.flare) deposit(target, 1);
+        if (leaf && target.burning && !p.flare) p.flare = 0.36;
+        if (leaf && contact.section?.thin) {
+          pos.copy(p.prev).addScaledVector(vel, STEP);
+        } else if (leaf && pos.y < hit.center.y + hit.height / 2 - 0.02) {
           // A leaf that hits a wall loses its forward speed and slides down.
           pos.addScaledVector(vel.normalize(), -0.025);
           vel.set(0, -0.25, 0);
@@ -326,7 +362,12 @@ export class Environment {
         pos.x * pos.x + pos.z * pos.z < 196
           ? 0.012
           : Math.max(sample(bed, pos.x, pos.z), this.surf.waves.at(pos.x, pos.z));
-      if (!contact && pos.y < floor && !leaf && !(owner === this.camp && pos.distanceToSquared(owner.center) < .6)) {
+      if (
+        !contact &&
+        pos.y < floor &&
+        !leaf &&
+        !(owner === this.camp && pos.distanceToSquared(owner.center) < 0.6)
+      ) {
         this.grassFire.contact(pos.x, pos.z, p.power * 0.62, water ? 0.15 : 0);
       }
       if (p.life <= 0 || pos.y < floor || pos.length() > 34) pool.splice(i, 1);
@@ -335,28 +376,32 @@ export class Environment {
   // Fine sparks cool in flight. These tracers have their own budget and
   // random stream so they never consume water or ignition contacts.
   updateSparks() {
-    const rng = this.sparkRandom, flow = v();
+    const rng = this.sparkRandom,
+      flow = v();
     for (const box of this.solids) {
       if (!box.burning || this.sparks.length >= 720 || rng() > STEP * 24 * box.intensity) continue;
       const pos = this.flamePoint(box);
-      if (box.owner) pos.addScaledVector(box.axes[1], rng(-.74,.94));
-      else if (box !== this.camp && box !== this.brazier) pos.y += box.height * .45;
-      pos.add(v(rng(-.26,.26),rng(.08,.38),rng(-.26,.26)));
-      const vel = v(rng(-1.3,1.3),rng(1.7,4.6),rng(-1.3,1.3));
-      const life = rng(.42,1.26);
-      this.sparks.push({ pos, vel, life, maxLife: life, owner: box, size: rng(.016,.047) });
+      pos.add(v(rng(-0.26, 0.26), rng(0.08, 0.38), rng(-0.26, 0.26)));
+      const vel = v(rng(-1.3, 1.3), rng(1.7, 4.6), rng(-1.3, 1.3));
+      const life = rng(0.42, 1.26);
+      this.sparks.push({ pos, vel, life, maxLife: life, owner: box, size: rng(0.016, 0.047) });
     }
     const next = v();
     for (let i = this.sparks.length - 1; i >= 0; i--) {
-      const p = this.sparks[i], { pos, vel, owner } = p;
+      const p = this.sparks[i],
+        { pos, vel, owner } = p;
       this.local(pos, owner.owner || owner, flow);
-      vel.x += (flow.x*.39 - vel.x) * STEP*2.7;
-      vel.z += (flow.z*.39 - vel.z) * STEP*2.7;
-      vel.y += (flow.y*.26 - 2.8) * STEP;
+      vel.x += (flow.x * 0.39 - vel.x) * STEP * 2.7;
+      vel.z += (flow.z * 0.39 - vel.z) * STEP * 2.7;
+      vel.y += (flow.y * 0.26 - 2.8) * STEP;
       next.copy(pos).addScaledVector(vel, STEP);
       p.life -= STEP;
-      if (p.life <= 0 || next.y < groundHeight(next.x,next.z) ||
-          firstContact(pos,next,this.grid.along(pos,next),owner)) this.sparks.splice(i,1);
+      if (
+        p.life <= 0 ||
+        next.y < groundHeight(next.x, next.z) ||
+        firstContact(pos, next, this.grid.along(pos, next), owner)
+      )
+        this.sparks.splice(i, 1);
       else pos.copy(next);
     }
   }
@@ -374,9 +419,11 @@ export class Environment {
     for (const tree of this.trees) tree.rig.step(this, STEP);
     for (const shrub of this.shrubs) shrub.step(this, STEP);
     this.updateHanging();
+    this.fireSections.updatePositions();
     this.surf.advance(this, STEP);
     this.updateParticles();
     this.updateSparks();
+    this.smoke.step(this, STEP);
     return this.events;
   }
   dispose() {
