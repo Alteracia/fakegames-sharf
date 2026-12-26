@@ -52,6 +52,7 @@
             <option>Gate</option>
             <option>Old tree</option>
             <option>Oak</option>
+            <option>Shore pine</option>
             <option>Banner</option>
             <option>Chime</option>
             <option>Fountain</option>
@@ -120,6 +121,12 @@
         <div class="row scale"><span>0</span><span>25</span></div>
         <div class="row gust-reading"><span id="gustLabel">Gust adds</span><span id="gustSpeed"></span></div>
         <button id="gust" class="primary"><span data-icon="wind"></span>Trigger gust <kbd>G</kbd></button>
+        <label class="season-row">Season
+          <select id="season" aria-label="Island season">
+            <option value="green">Green</option>
+            <option value="autumn">Autumn</option>
+          </select>
+        </label>
         <label class="overlay-row"
           ><span data-icon="layers"></span>Wind field<input
             type="checkbox"
@@ -165,6 +172,10 @@
       </div>
       <p>Drag the compass to set where wind comes from. Try these experiments at <b>12 m/s</b>.</p>
       <ul>
+        <li>
+          <b>180° · Shore pine</b> — Trigger a gust to fell the pine toward the water.
+          Switch to Autumn to see dry seed heads and leaves blowing from the deciduous trees.
+        </li>
         <li>
           <b>0° · North Shore</b> — Press <kbd>G</kbd> as a wave approaches the rocks. Watch the spray
           reach the posts and brazier. Select <b>Breakers</b> for a close view. Reset, then try

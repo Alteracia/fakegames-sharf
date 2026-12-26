@@ -559,3 +559,17 @@ li {
   padding: 4px 3px;
   text-align: left;
 }
+.season-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 12px;
+  font-size: 13px;
+}
+#season {
+  padding: 3px 8px;
+  border: 1px solid #f5dfac5c;
+  border-radius: 6px;
+  cursor: pointer;
+  appearance: auto;
+}

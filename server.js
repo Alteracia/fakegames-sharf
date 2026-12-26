@@ -10,6 +10,7 @@ const routes = new Map([
   ['/addons/libs/ammo.wasm.js', 'node_modules/three/examples/jsm/libs/ammo.wasm.js'],
   ['/addons/libs/ammo.wasm.wasm', 'node_modules/three/examples/jsm/libs/ammo.wasm.wasm'],
   ['/addons/loaders/GLTFLoader.js', 'node_modules/three/examples/jsm/loaders/GLTFLoader.js'],
+  ['/addons/libs/meshopt_decoder.module.js', 'node_modules/three/examples/jsm/libs/meshopt_decoder.module.js'],
   ['/addons/utils/BufferGeometryUtils.js', 'node_modules/three/examples/jsm/utils/BufferGeometryUtils.js'],
   ['/addons/controls/OrbitControls.js', 'node_modules/three/examples/jsm/controls/OrbitControls.js'],
   ['/addons/objects/Reflector.js', 'node_modules/three/examples/jsm/objects/Reflector.js'],
@@ -20,6 +21,9 @@ for (const name of [
   'environment-app.js',
   'environment-wind.js',
   'environment-model.js',
+  'environment-trees.js',
+  'environment-foliage.js',
+  'environment-grass.js',
   'environment-physics.js',
   'environment-scene.js',
   'environment-landscape.js',
@@ -47,6 +51,10 @@ for (const name of [
   'CREDITS.md',
 ])
   routes.set('/' + name, name);
+for (const species of ['shore-pine', 'mountain-pine', 'fir', 'birch', 'oak', 'bush']) {
+  const path = 'vegetation/' + species + '.glb';
+  routes.set('/' + path, path);
+}
 const types = {
   '.glb': 'model/gltf-binary',
   '.wasm': 'application/wasm',

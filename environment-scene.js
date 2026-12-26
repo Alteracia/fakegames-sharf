@@ -1,6 +1,7 @@
 import * as T from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { randomStream } from './environment-model.js';
+import { plantAsset, plantMesh, plantBushes } from './environment-foliage.js';
 import { landscape } from './environment-landscape.js';
 
 const v = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z);
@@ -77,52 +78,6 @@ function makeWall(g, b, rng) {
   for (let i = 0; i < Math.round(w); i++) {
     const step = w / Math.round(w);
     add(g, box(step - 0.008, 0.095, 0.395, cap), -w / 2 + step * (i + 0.5), h / 2 - 0.022, 0);
-  }
-}
-function makeCrown(g, old, rng) {
-  const palette = (
-    old
-      ? [0x9b4726, 0xcd6025, 0xe38727, 0xf6ac37, 0xf7c656]
-      : [0x336848, 0x4e863e, 0x82a338, 0xabc640, 0xd7d953]
-  ).map((c) => mat(c));
-  for (let n = 0; n < 24; n++) {
-    const angle = n * 2.39,
-      y = rng(-0.52, 0.83),
-      r = (1 - Math.max(0, y) * 0.62) * rng(0.39, 1.08);
-    const part = add(
-      g,
-      sphere(rng(0.61, 1.1), palette[Math.max(0, Math.min(4, Math.floor(1.7 + y * 2.6 + rng(-1, 1))))], 0),
-      r * sin(angle),
-      y,
-      r * cos(angle)
-    );
-    part.scale.set(1, rng(0.64, 0.97), 1);
-    part.rotation.set(rng(), rng(), rng());
-  }
-}
-function makeTrunk(g, b, old) {
-  const h = b.height;
-  add(g, cylinder(0.137, 0.25, h, materials.bark, 9));
-  for (let i = 0; i < 6; i++) {
-    const a = 2.4 * i;
-    const branch = add(
-      g,
-      cylinder(0.06, 0.13, 1.94, materials.bark, 7),
-      0.53 * cos(a),
-      h / 2 - 0.92 + 0.26 * sin(a),
-      0.53 * sin(a)
-    );
-    branch.quaternion.setFromUnitVectors(up, v(0.73 * cos(a), 0.9, 0.73 * sin(a)).normalize());
-    if (!old) {
-      const root = add(
-        g,
-        cylinder(0.065, 0.14, 0.7, materials.bark, 6),
-        0.21 * cos(a),
-        0.17 - h / 2,
-        0.21 * sin(a)
-      );
-      root.quaternion.setFromUnitVectors(up, v(-cos(a), 1, -sin(a)).normalize());
-    }
   }
 }
 function makeGate(g) {
@@ -488,7 +443,9 @@ const skies = {
   },
 };
 
-export function createScene(model) {
+export async function createScene(model) {
+  const species = [...new Set(model.trees.map(t => t.species)), 'bush'];
+  const assets = new Map(await Promise.all(species.map(async name => [name, await plantAsset(name)])));
   const scene = new T.Scene(),
     rng = randomStream(172);
   const fill = new T.HemisphereLight(0xf3fcff, 0x839871, 1.3);
@@ -516,7 +473,7 @@ export function createScene(model) {
     ribbons = streamers(scene);
   const picks = [],
     parts = [],
-    updates = [];
+    updates = [plantBushes(scene, assets.get('bush'))];
   const light = add(scene, new T.PointLight(0xff8024, 3.8, 4, 1.4));
   const shoreLight = add(scene, new T.PointLight(0xff7931, 3.8, 4.5, 1.5));
   shoreLight.position.copy(model.brazier.center).y += 0.72;
@@ -535,8 +492,28 @@ export function createScene(model) {
     const id = b.id;
     let surface;
     if (id.endsWith('wall')) makeWall(g, b, rng);
-    else if (id === 'Old tree' || id === 'Oak') makeTrunk(g, b, id === 'Old tree');
-    else if (id.endsWith('canopy')) makeCrown(g, id.startsWith('Old'), rng);
+    else if (b.owner) {
+      const tree = b.owner;
+      if (tree.trunk === b) {
+        const plant = plantMesh(assets.get(tree.species), {
+          height: tree.height, yaw: tree.yaw, cut: tree.cut, offset: -tree.cut - b.half.y,
+        });
+        g.add(plant.group);
+        surface = plant.surfaces[0];
+        updates.push(sim => {
+          const t = sim.byId.get(id).owner;
+          const u = plant.uniforms, standing = t.state === 'standing';
+          u.plantWind.value.set(t.sway.x, t.sway.z).multiplyScalar(standing ? .72 : .025);
+          u.plantClock.value = sim.time;
+          u.fallen.value = standing ? 0 : 1;
+          u.autumn.value = t.deciduous && sim.season === 'autumn' ? 1 : 0;
+          for (const other of plant.surfaces.slice(1)) {
+            other.color.copy(surface.color);
+            other.emissive.copy(surface.emissive);
+          }
+        });
+      } else surface = mat(0xffffff); // Fire can still catch in the live crown volume.
+    }
     else if (id === 'Gate') makeGate(g);
     else if (id === 'Stump') add(g, cylinder(0.246, 0.32, b.height, materials.bark));
     else if (id === 'Fountain') {
@@ -602,7 +579,7 @@ export function createScene(model) {
       flame.visible = glow.visible = b.burning;
       if (!b.burning) continue;
       const pos = sim.flamePoint(b);
-      if (b !== sim.camp && b !== sim.brazier) pos.y += b.height * 0.44;
+      if (b !== sim.camp && b !== sim.brazier && !b.owner) pos.y += b.height * 0.44;
       flame.position.copy(pos);
       const flow = sim.local(pos, b);
       const dir = flow.multiplyScalar(0.06).add(up).normalize();

@@ -3,6 +3,7 @@ import { Wind, sampleWind, obstacle, pose, firstContact, stepChime } from './env
 import { DebrisWorld } from './environment-physics.js';
 import { Surf } from './environment-surf.js';
 import { groundHeight, bed, sample } from './environment-coast.js';
+import { plantings, treeWood, poseWood, capsuleTouchesWood } from './environment-trees.js';
 
 const v = (x = 0, y = 0, z = 0) => new Vector3(x, y, z);
 const up = v(0, 1, 0);
@@ -47,6 +48,8 @@ export class Environment {
     this.surf = new Surf(this.wind.velocity, randomStream(1271));
     this.time = 0;
     this.tick = 0;
+    this.season = 'green';
+    this.leafCount = 0;
     this.random = randomStream(339);
     this.particles = [];
     this.events = [];
@@ -69,19 +72,20 @@ export class Environment {
     });
     for (const x of [2.52, 5.23]) make('Post ' + x, x, 1.05, 2.4, 0.2, 2.1, 0.2, true);
     this.trees = [];
-    for (const [id, x, z, height, old] of [
-      ['Old tree', -6.7, -5.7, 3.85, true],
-      ['Oak', 2.45, -5.6, 4.35, false],
-    ]) {
-      const cut = old ? height * 0.51 : 0;
-      const trunk = make(id, x, (height + cut) / 2, z, 0.49, height - cut, 0.49, true);
-      if (old) make('Stump', x, cut / 2, z, 0.52, cut, 0.52, true);
-      const crown = make(id + ' canopy', x, height, z, 2.12, 1.74, 2.0, true);
+    for (const [id, species, x, z, height] of plantings) {
+      const old = id === 'Old tree', cut = old ? height * 0.32 : 0;
+      const ground = groundHeight(x, z), top = height * 0.76;
+      const width = height * 0.087;
+      const trunk = make(id, x, ground + (top + cut) / 2, z, width, top - cut, width, true);
+      if (old) make('Stump', x, ground + cut / 2, z, width, cut, width, true);
+      const crown = make(id + ' canopy', x, ground + top, z, height * 0.39, height * 0.36, height * 0.39, true);
       const tree = {
         id,
         old,
         height,
-        base: v(x, cut, z),
+        species, cut, deciduous: species === 'birch' || species === 'oak',
+        yaw: Math.sin(x + z) * Math.PI,
+        base: v(x, ground + cut, z),
         trunk,
         crown,
         state: 'standing',
@@ -91,6 +95,8 @@ export class Environment {
         leaves: 0,
       };
       trunk.owner = crown.owner = tree;
+      tree.wood = treeWood(tree);
+      poseWood(tree);
       this.trees.push(tree);
     }
     this.cloth = make('Banner', -6.2, 2.01, 3.7, 2.2, 1.42, 0.09, true);
@@ -121,11 +127,14 @@ export class Environment {
       shoreProp('Pier post', -7.57, 17.1, 0.29, 1.21),
       shoreProp('Mooring', -4.55, 19.22, 0.31, 0.94),
     ];
-    this.physics = new DebrisWorld(Ammo, this.solids);
+    this.physics = new DebrisWorld(Ammo, this.solids, this.surf.waves);
     this.forces = (box) => this.local(box.center, box.owner || box);
   }
   local(point, ignore = null, out) {
     return sampleWind(point, this.wind.velocity, this.solids, ignore, out);
+  }
+  fallenTreeContact(a, b, radius) {
+    return this.trees.find(tree => tree.state !== 'standing' && capsuleTouchesWood(a, b, radius, tree.wood));
   }
   emit(type, box, details = {}) {
     this.events.push({ tick: this.tick, type, id: box.id, ...details });
@@ -202,11 +211,14 @@ export class Environment {
     crown.center.copy(trunk.center).add(trunk.axes[1]);
     crown.rotation.copy(trunk.rotation);
     pose(crown);
-    this.physics.follow(crown);
     this.physics.follow(trunk);
-    tree.leaves += Math.max(0, speed - 8) * STEP * 1.95;
+    poseWood(tree);
+    if (tree.deciduous && this.season === 'autumn')
+      tree.leaves += Math.max(0, speed - 8) * STEP * 0.58;
     while (tree.leaves >= 1) {
       tree.leaves--;
+      if (this.leafCount >= 140) continue;
+      this.leafCount++;
       const r = this.random;
       const pos = crown.center.clone().add(v(r(-1, 1), r(-0.6, 0.9), r(-1, 1)));
       this.particle(
@@ -316,6 +328,7 @@ export class Environment {
     this.wind.advance(STEP);
     for (const b of this.solids) remember(b);
     this.updateGate();
+    this.leafCount = this.particles.reduce((n, p) => n + (p.type === 'leaf'), 0);
     for (const t of this.trees) this.updateTree(t);
     this.physics.step(STEP, this.forces);
     this.updateHanging();

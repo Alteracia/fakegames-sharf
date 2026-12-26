@@ -190,12 +190,15 @@ function exercise(hz) {
     assert.ok(notes.size >= 2, 'multiple real clapper contacts');
     assert.ok(sim.gate.detached && sim.gate.center.distanceTo(v(3.875, 1, 2.4)) > 1.5);
     assert.deepEqual(
-      sim.trees.map((t) => t.state),
+      ['Old tree', 'Oak'].map(id => sim.byId.get(id).owner.state),
       ['snapped', 'uprooted']
     );
     assert.ok(
-      sim.trees.every((t) => t.crown.center.y > 0.7 && t.crown.center.y < 2.6),
-      'fallen crowns supported by ground'
+      ['Old tree','Oak'].every(id => {
+        const b = sim.byId.get(id);
+        return b.center.y >= atBed(bed, b.center.x, b.center.z) && b.center.y < 1.5;
+      }),
+      'fallen wood rests close to the meadow'
     );
     assert.ok(sim.particles.length < 650);
     return trace;
@@ -228,6 +231,46 @@ for (let i = 0; i < 180; i++) {
   assert.ok(!fresh.step().some((e) => e.type === 'strike'), 'calm does not generate notes');
 }
 fresh.dispose();
+
+// Probe the same oriented capsules a future character controller will consume.
+// Place the test tree over dry land, across the shore and clear of the seabed.
+for (const [site, z] of [['land', 10], ['bank', 20], ['water', 28]]) {
+  const sim = new Environment(Ammo);
+  try {
+    const tree = sim.byId.get('Shore pine').owner, trunk = tree.trunk;
+    trunk.center.set(4, 2, z);
+    trunk.rotation.setFromAxisAngle(v(1,0,0), Math.PI/2);
+    pose(trunk);
+    tree.state = 'uprooted';
+    sim.physics.release(trunk, v(0,0,0), tree.crown);
+    for (let i=0;i<600;i++) sim.physics.step(STEP, () => v(0,0,0));
+    const settled = trunk.center.clone();
+    for (let i=0;i<600;i++) {
+      sim.physics.step(STEP, () => i%120<60 ? v(0,0,56) : v(56,0,0));
+    }
+    if (site === 'land') {
+      assert.ok(settled.distanceTo(trunk.center)<.04 && !tree.afloat, 'settled trunk holds through peak gusts');
+    } else if (site === 'water') {
+      assert.ok(tree.afloat && Math.abs(trunk.center.y-sim.surf.waves.at(trunk.center.x,trunk.center.z))<.35);
+      assert.ok(trunk.center.y-atBed(bed,trunk.center.x,trunk.center.z)>1, 'floating clear of the bed');
+    } else {
+      assert.ok(tree.afloat, 'wave supports the seaward end');
+      const end=tree.wood[0].start, gap=end.y-atBed(bed,end.x,end.z);
+      assert.ok(gap>=0 && gap<.6, 'bank supports the landward end');
+    }
+    const arm = tree.wood.slice(1).sort((a,b) => b.a.distanceTo(b.b)-a.a.distanceTo(a.b))[0];
+    for (const point of [trunk.center,arm.end]) {
+      let blocked=false;
+      for (let i=-5;i<=5;i++) {
+        const foot=point.clone().add(v(i*.12,.02,0));
+        if(sim.fallenTreeContact(foot,foot.clone().add(v(0,.9,0)),.15)===tree) blocked=true;
+      }
+      assert.ok(blocked, 'character sweep hits wood at '+site);
+    }
+    const gap=trunk.center.clone().add(v(2,0,0));
+    assert.ok(!sim.fallenTreeContact(gap,gap.clone().add(v(0,.9,0)),.15), 'clear space stays passable');
+  } finally { sim.dispose(); }
+}
 
 function coast(speed, bearing, steps, check) {
   const sim = new Environment(Ammo, speed, bearing);

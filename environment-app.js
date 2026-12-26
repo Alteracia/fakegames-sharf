@@ -36,7 +36,7 @@ renderer.toneMappingExposure = 1.01;
 
 const Ammo = await window.Ammo({ locateFile: (name) => '/addons/libs/' + name });
 let sim = new Environment(Ammo);
-const { scene, picks, draw, setLighting } = createScene(sim);
+const { scene, picks, draw, setLighting } = await createScene(sim);
 const lighting = [['day', 'Daylight'], ['dusk', 'Sunset'], ['moon', 'Moonlight']];
 let lightIndex = 0;
 function changeLighting(next) {
@@ -144,7 +144,7 @@ function select(id) {
     Hearth: [-1.4, 4.55, 7.4],
     'West crate': [1.45, 3.2, 5.6],
     'East crate': [1.45, 3.2, 5.6],
-  }[id];
+  }[id] || [4, 3.5, 7];
   controls.target.copy(target());
   camera.position
     .copy(target())
@@ -213,8 +213,10 @@ function updateCamera(dt) {
     if (focus === 'Gate')
       readout +=
         '\n' + (part.detached ? 'Detached' : Math.round((Math.abs(part.theta) * 180) / Math.PI) + 'Â° open');
-    if (focus === 'Oak' || focus === 'Old tree')
-      readout += '\n' + sim.trees.find((t) => t.id === focus).state;
+    if (part?.owner) {
+      const tree = part.owner;
+      readout += '\n' + tree.state + (tree.afloat ? ' · waterborne' : '');
+    }
     if ($('reading').textContent !== readout) $('reading').textContent = readout;
   }
   camera.position.y = T.MathUtils.clamp(camera.position.y, 0.26, 58);
@@ -382,6 +384,7 @@ function reset() {
   sim.dispose();
   silence();
   sim = new Environment(Ammo, wind.speed, wind.bearing);
+  sim.season = $('season').value;
   wind = sim.wind;
   if (id) {
     camera.position.add(target()).sub(oldTarget);
@@ -457,6 +460,10 @@ $('gust').onclick = () => {
   wind.trigger();
   setPlaying(true);
   updateUI();
+};
+$('season').onchange = e => {
+  sim.season = e.target.value;
+  e.target.blur();
 };
 $('reset').onclick = reset;
 $('play').onclick = () => setPlaying(!playing);
@@ -551,6 +558,7 @@ function frame(now) {
   const state = [
     sim.tick,
     lightIndex,
+    sim.season,
     wind.bearing,
     wind.speed,
     $('overlay').checked,
@@ -582,7 +590,7 @@ function frame(now) {
 $('windPanel').hidden = innerWidth < 740 || innerHeight < 480;
 $('panelSwitch').setAttribute('aria-expanded', !$('windPanel').hidden);
 layout();
-select('North Shore');
+select('Shore pine');
 setPlaying(true);
 updateUI();
 frame(last);
