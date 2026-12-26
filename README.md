@@ -6,6 +6,8 @@ Explore a rocky northern island with a free camera. Steer the wind to build wave
 
 Use Node.js 22 or later. Run `npm ci` once, then `npm start` and open [the local demo](http://127.0.0.1:5174/) in a browser with WebGL 2. All assets and the physics library load locally. Set `$env:WIND_PORT = '5186'` in PowerShell before starting to use a different port.
 
+Keep `npm start` running while you edit. Saving a served JavaScript, HTML, CSS or asset file reloads the browser and resets the scene. Restart the server after editing `server.js` itself.
+
 ## Explore the grove
 
 The demo opens at **Grove** with a wind from 0° at 12 m/s. All 19 island trees can burn, snap or uproot. The distant tree line is scenery.

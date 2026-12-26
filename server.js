@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { watch } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { extname } from 'node:path';
 
@@ -75,11 +76,43 @@ const types = {
   '.md': 'text/plain',
 };
 const port = Number(process.env.WIND_PORT || 5174);
+const clients = new Set();
+let revision = Date.now();
+let pending;
+// Watch directories so editors that replace files on save keep working.
+const files = new Set([...routes.values()].filter(file => !file.startsWith('node_modules/')));
+for (const dir of new Set([...files].map(file => file.slice(0, file.lastIndexOf('/') + 1)))) {
+  watch(new URL('./' + dir, import.meta.url), (_, name) => {
+    if (!files.has(dir + name)) return;
+    clearTimeout(pending);
+    pending = setTimeout(() => {
+      revision++;
+      for (const client of clients) client.write(`data: ${revision}\n\n`);
+    }, 150);
+  });
+}
+
 createServer(async (req, res) => {
+  if (req.url === '/__reload') {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+    res.write(`data: ${revision}\n\n`);
+    clients.add(res);
+    res.on('close', () => clients.delete(res));
+    return;
+  }
   const path = routes.get(req.url.split('?')[0]);
   if (!path) return res.writeHead(404).end();
   try {
-    const data = await readFile(new URL(path, import.meta.url));
+    const version = revision;
+    let data = await readFile(new URL(path, import.meta.url));
+    if (path === 'index.html') {
+      data = data.toString().replace('</body>', `<script>
+      const updates = new EventSource('/__reload');
+      updates.onmessage = event => {
+        if (event.data !== '${version}') location.reload();
+      };
+    </script></body>`);
+    }
     res.writeHead(200, { 'Content-Type': types[extname(path)], 'Cache-Control': 'no-cache' });
     res.end(data);
   } catch {
