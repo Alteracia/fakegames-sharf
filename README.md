@@ -8,6 +8,15 @@ Use Node.js 22 or later. Run `npm ci` once, then `npm start` and open [the local
 
 Keep `npm start` running while you edit. Saving a served JavaScript, HTML, CSS or asset file reloads the browser and resets the scene. Restart the server after editing `server.js` itself.
 
+## Sail around the island
+
+Select **Sailboat** under **Camera focus** to launch in open water. Drag to orbit and scroll to zoom. The boat keeps sailing when you change views. Select it again to catch up with it.
+
+- **Steer with the compass.** The dial sets the wind source. At 0° the wind blows south and the bow turns toward 180°. The small gold marker tracks the bow. At 12 m/s, turn the dial a little at a time to follow the channel. The sail trims itself.
+- **Free a grounded boat.** Put the wind source on the side of the bank you hit and press **G**. A gust can slide the hull off either shore when the way back is clear.
+- **Try a capsize.** While sailing steadily, change the wind by a quarter turn and immediately press **G**. The overturned boat drifts until you select **Recover boat**. Recovery rights it in place or moves it to the nearest clear water. Water in the cockpit is visual and clears as the boat rights itself.
+- **Reset.** Press **R** to restore the whole island. With the boat selected, this launches a fresh boat. From another view, the boat waits for you to select it again.
+
 ## Explore the grove
 
 The demo opens at **Grove** with a wind from 0° at 12 m/s. All 19 island trees can burn, snap or uproot. The distant tree line is scenery.

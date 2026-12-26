@@ -545,6 +545,35 @@ export class Surf {
       if (s.age >= s.duration) this.splashes.splice(i, 1);
     }
   }
+  // Disturb only the strip outside the moving hull. The buoyancy samples
+  // sit inboard of the bow wave and never get lift from their own wake.
+  boatWake(boat) {
+    const { center, forward } = boat;
+    const speed = boat.velocity.dot(forward);
+    const strength = smoothstep(speed, 0.12, 2.6);
+    if (!strength || boat.capsized) return;
+    const x = forward.x, z = forward.z;
+    const u = Math.round((center.x + HALF) / CELL), v = Math.round((center.z + HALF) / CELL);
+    const water = this.waves.height;
+    for (let j = v - 16; j <= v + 16; j++) for (let i = u - 16; i <= u + 16; i++) {
+      const dx = coord(i) - center.x, dz = coord(j) - center.z;
+      const along = dx * x + dz * z;
+      if (along < -2.6 || along > 2.2) continue;
+      const side = Math.abs(dx * z - dz * x);
+      const crest = 0.92 + 0.28 * max(0, -along) - 0.18 * max(0, along) ** 2;
+      const d = (side - crest) / 0.32;
+      const k = j * N + i;
+      if (Math.abs(d) > 1 || bed[k] >= water[k]) continue;
+      const height = strength * (1 - d * d) ** 2 * smoothstep(along, -2.6, 0.8) *
+        (1 - smoothstep(along, 1.65, 2.2));
+      water[k] = min(SEA + 0.79, water[k] + 0.115 * height);
+    }
+    for (const sign of [-1, 1]) {
+      for (const [a, width, radius] of [[1.45, 0.56, 0.31], [0.98, 0.79, 0.29], [-1.4, 0.72, 0.36]]) {
+        this.aerate(center.x + x * a + sign * z * width, center.z + z * a - sign * x * width, radius, 0.93 * strength);
+      }
+    }
+  }
   advance(sim, dt) {
     this.waves.advance(sim.wind.velocity, sim.time, dt);
     const dir = this.waves.direction;
@@ -558,6 +587,7 @@ export class Surf {
       }
     }
     this.shore(sim, dt);
+    if (sim.boat) this.boatWake(sim.boat);
     this.obstacles(sim);
     const { drops, flow, waves } = this;
     for (let i = drops.length - 1; i >= 0; i--) {

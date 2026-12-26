@@ -3,6 +3,23 @@ import { SEA, N, CELL, HALF, bed } from './environment-coast.js';
 import { MAX_SPRAY } from './environment-surf.js';
 import { foamTexture, rippleTexture, captureCoast } from './environment-water-maps.js';
 import { createSplashes } from './environment-splash.js';
+import { STERN, BOW } from './environment-boat.js';
+
+// Evaluate the same flared stations as hullPoint in boat coordinates.
+// The cut ends inside the thickness of the planking, including when heeled.
+const hullMask = `
+  uniform mat4 worldToBoat;
+  uniform float dryHull;
+  bool inCockpit(vec3 world) {
+    if (dryHull <= 0.) return false;
+    vec3 p = (worldToBoat * vec4(world,1.)).xyz;
+    if (abs(p.x) > .8 || p.z < ${STERN} || p.z > ${BOW}) return false;
+    float z2 = p.z*p.z, fore = max(0.,p.z)*max(0.,p.z);
+    float rise = .031*z2 + .028*fore;
+    float t = (p.y+.31-rise)/(.74-.3*rise);
+    float width = (.79-.095*z2-.108*fore)*(.44+.56*sqrt(clamp(t,0.,1.)));
+    return t > 0. && t < dryHull && abs(p.x) < width-.012;
+  }`;
 
 // Seamless paint grain. Store the two slope components separately so that
 // shifting the grain changes small highlights without displacing the shore.
@@ -221,7 +238,9 @@ function breakers(scene, uniforms) {
       uniform vec2 drift,travel;
       varying vec3 worldPos;
       varying vec4 roll;
+      ${hullMask}
       void main(){
+        if(inCockpit(worldPos)) discard;
         vec2 p=worldPos.xz-drift*.53-worldPos.y*travel*1.16;
         vec3 rough=texture2D(ripples,p*.21).rgb-.5;
         vec3 pools=texture2D(foamMap,p*.46+rough.rg*.064).rgb;
@@ -371,6 +390,8 @@ export function createWater(scene, sun) {
   const material = new T.ShaderMaterial({
     uniforms: {
       surface: { value: map },
+      worldToBoat: { value: new T.Matrix4() },
+      dryHull: { value: 0 },
       sea: { value: SEA },
       cell: { value: CELL },
       count: { value: N },
@@ -413,8 +434,9 @@ export function createWater(scene, sun) {
     varying vec3 worldPos;
     varying vec2 uv0;
     varying vec3 slope;
-
+    ${hullMask}
     void main(){
+      if(inCockpit(worldPos)) discard;
       vec4 field=texture2D(surface,uv0);
       float elev=worldPos.y-sea;
       float depth=max(.0,elev+3.-field.g*255./63.);
@@ -517,6 +539,10 @@ export function createWater(scene, sun) {
   const updateSplashes = createSplashes(ocean, material.uniforms);
   const update = (sim) => {
     const { waves, foam, wet } = sim.surf;
+    const boat = sim.boat;
+    material.uniforms.dryHull.value = boat ? T.MathUtils.smoothstep(boat.up.y, 0.15, 0.82) : 0;
+    if (boat) material.uniforms.worldToBoat.value.makeRotationFromQuaternion(boat.rotation)
+      .setPosition(boat.center).invert();
     const pit = sim.brazier.center;
     material.uniforms.fire.value.set(pit.x, pit.y + 0.72, pit.z, sim.brazier.intensity);
     material.uniforms.clock.value = sim.time;

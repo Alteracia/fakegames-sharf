@@ -206,6 +206,83 @@ function exercise(hz) {
 }
 const baseline = exercise(60);
 for (const hz of [30, 120]) assert.deepEqual(exercise(hz), baseline, 'same events at ' + hz + ' fps');
+
+function sail(hz) {
+  const sim = new Environment(Ammo);
+  const trace = [];
+  try {
+    assert.equal(sim.boat, undefined);
+    const b = sim.launchBoat();
+    assert.equal(sim.launchBoat(), b);
+    const start = b.center.clone();
+    let accumulator = 0, drift, recovery;
+    for (let frame = 0; frame < 9 * hz; frame++) {
+      accumulator += 60;
+      while (accumulator >= hz) {
+        accumulator -= hz;
+        if (sim.tick === 120) {
+          assert.equal(sim.physics.free.length, 0);
+          assert.ok(b.center.z < start.z - 1 && b.speed > 1, 'sails without loose debris');
+          assert.ok(sim.surf.offshoreFoam.size > 0, 'leaves a wake');
+          sim.wind.bearing = 90;
+        }
+        if (sim.tick === 150) assert.ok(b.forward.x > 0.1 && b.forward.z < -0.5, 'turn has inertia');
+        if (sim.tick === 255) {
+          assert.ok(b.forward.x > 0.94 && !b.capsized, 'ordinary turn completes downwind');
+          sim.wind.bearing = 180;
+          sim.wind.trigger();
+        }
+        if (sim.tick === 330) {
+          assert.ok(b.capsized && b.up.y < 0.3, 'crosswind knocks the sail into the water');
+          drift = b.center.clone();
+        }
+        if (sim.tick === 405) {
+          assert.ok(b.capsized && b.center.distanceTo(drift) > 0.05, 'remains afloat and drifts');
+          recovery = b.center.clone();
+          assert.ok(b.recover());
+          assert.ok(!b.recover(), 'recovery cannot start twice');
+        }
+        sim.step();
+        if (sim.tick % 15 === 0)
+          trace.push([sim.tick, ...b.center.toArray(), ...b.rotation.toArray(), b.capsized, b.grounded]);
+      }
+    }
+    assert.ok(!b.capsized && !b.recovery && b.up.y > 0.9);
+    assert.ok(b.center.distanceTo(recovery) < 0.8, 'rights in place in open water');
+    assert.ok(Math.abs(b.center.y - SEA) < 0.55);
+    return trace;
+  } finally {
+    sim.dispose();
+  }
+}
+const sailing = sail(60);
+for (const hz of [30, 120]) assert.deepEqual(sail(hz), sailing, 'same sailing motion at ' + hz + ' fps');
+console.log('Wind steering, capsize, drift and manual recovery passed at 30, 60 and 120 Hz.');
+
+for (const bearing of [90, 270]) {
+  const sim = new Environment(Ammo);
+  try {
+    const b = sim.launchBoat();
+    const outer = bearing === 90;
+    for (let i = 0; i < 510; i++) {
+      if (i === 120) sim.wind.bearing = bearing;
+      sim.step();
+    }
+    const x = b.center.x;
+    assert.ok(b.grounded && b.speed < 0.6 && !b.capsized, 'stops at bank ' + bearing);
+    assert.ok(outer ? x > 31 && x < 35 : x > 19 && x < 24);
+    const clear = b.clearWater(b.center, true);
+    assert.ok(clear && (outer ? clear.x < x : clear.x > x), 'finds nearby deeper water');
+    sim.wind.bearing = (bearing + 180) % 360;
+    sim.wind.trigger();
+    for (let i = 0; i < 125; i++) sim.step();
+    assert.ok(!b.grounded && !b.capsized && (outer ? x - b.center.x : b.center.x - x) > 1,
+      'an offshore gust frees the boat at bank ' + bearing);
+  } finally {
+    sim.dispose();
+  }
+}
+console.log('Grounding, recovery clearance and offshore gusts passed on both banks.');
 const fresh = new Environment(Ammo);
 assert.ok(fresh.brazier.burning && fresh.posts.every((p) => !p.wetness));
 assert.ok(!fresh.surf.drops.length && !fresh.surf.splashes.length && !fresh.surf.foam.some(Boolean));

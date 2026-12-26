@@ -2,6 +2,7 @@ import { Vector3, MathUtils } from 'three';
 import { Wind, sampleWind, obstacle, pose, firstContact, stepChime, ObstacleGrid } from './environment-wind.js';
 import { plantTrees, woodSurface, seasons } from './environment-trees.js';
 import { DebrisWorld } from './environment-physics.js';
+import { Sailboat } from './environment-boat.js';
 import { Surf } from './environment-surf.js';
 import { groundHeight, bed, sample } from './environment-coast.js';
 import { randomStream } from './environment-field.js';
@@ -112,6 +113,9 @@ export class Environment {
   local(point, ignore = null, out) {
     const candidates = this.moving ? this.solids : (this.grid.at(point)?.wind ?? []);
     return sampleWind(point, this.wind.velocity, candidates, ignore, out);
+  }
+  launchBoat() {
+    return this.boat ??= new Sailboat(this);
   }
   emit(type, box, details = {}) {
     this.events.push({ tick: this.tick, type, id: box.id, ...details });
@@ -413,7 +417,7 @@ export class Environment {
     this.moving = true;
     this.updateGate();
     for (const t of this.trees) this.updateTree(t);
-    this.physics.step(STEP, this.forces, this.surf.waves);
+    this.physics.step(STEP, this.forces, this.surf.waves, this.boat);
     this.grid.refresh();
     this.moving = false;
     for (const tree of this.trees) tree.rig.step(this, STEP);

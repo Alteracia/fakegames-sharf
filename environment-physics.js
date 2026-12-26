@@ -134,8 +134,9 @@ export class DebrisWorld {
     }
     tree.immersed = wet;
   }
-  step(dt, field, waves) {
-    if (!this.free.length) return;
+  step(dt, field, waves, boat) {
+    if (!this.free.length && !boat) return;
+    boat?.applyForces(dt);
     for (const part of this.free) {
       const { body, box, crown } = part;
       if (crown) {
@@ -158,6 +159,7 @@ export class DebrisWorld {
     // Thin forks sweep faster than their diameter during a fall. Resolve
     // landings at 180 Hz so they cannot skip the heightfield triangles.
     this.world.stepSimulation(dt, 3, dt / 3);
+    boat?.readMotion(dt);
     for (const part of this.free) {
       const { body, box, crown } = part;
       const transform = body.getWorldTransform(),

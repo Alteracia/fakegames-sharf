@@ -45,6 +45,7 @@
             <option>Shrubs</option>
             <option>Trail</option>
             <option>North Shore</option>
+            <option>Sailboat</option>
             <option>Breakers</option>
             <option>Brazier</option>
             <option>Pier post</option>
@@ -87,6 +88,7 @@
         <div id="reading" class="glass" hidden>
           <div id="measure"></div>
           <button id="ignite" hidden>Ignite tree</button>
+          <button id="recover" hidden>Recover boat</button>
         </div>
       </div>
       <aside class="glass wind-panel" id="windPanel" aria-label="Wind controls">
@@ -111,6 +113,9 @@
                 <path d="M68 28V94" stroke="currentColor" stroke-width="2.2" />
                 <path d="M68 106 57 84 68 89 79 84Z" fill="currentColor" />
                 <circle cx="68" cy="26" r="4.3" fill="currentColor" />
+              </g>
+              <g id="boatBearing" visibility="hidden" fill="#ffda8b">
+                <path d="M68 16 73 28 68 26 63 28Z" stroke="#203c35" stroke-width="1.5"/>
               </g>
             </svg>
           </div>
@@ -179,6 +184,10 @@
         <button id="close" aria-label="Close guide">×</button>
       </div>
       <p>Drag the compass to set where wind comes from. Try these experiments at <b>12 m/s</b>.</p>
+      <p><b>Sailboat</b> — Select it to launch. The gold marker shows the bow. Move the wind source
+        opposite your desired course. Turn gradually to sail around the island, or turn sharply and
+        press <kbd>G</kbd> for a crosswind gust. To leave a bank, blow toward open water and trigger
+        a gust. If you capsize, choose <b>Recover boat</b>.</p>
       <ul>
         <li>
           <b>Grove</b> — Change the season beside the lighting button. Pause to compare the same

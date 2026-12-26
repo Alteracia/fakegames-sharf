@@ -31,6 +31,8 @@ for (const name of [
   'environment-vegetation.js',
   'environment-undergrowth.js',
   'environment-physics.js',
+  'environment-boat.js',
+  'environment-boat-view.js',
   'environment-scene.js',
   'environment-landscape.js',
   'environment-ground.js',

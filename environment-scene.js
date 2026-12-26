@@ -5,6 +5,7 @@ import { addTree, Sprigs } from './environment-vegetation.js';
 import { streamerSites } from './environment-sections.js';
 import { fireEffects } from './environment-flames.js';
 import { landscape } from './environment-landscape.js';
+import { boatView } from './environment-boat-view.js';
 
 const v = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z);
 const up = v(0, 1, 0);
@@ -579,7 +580,7 @@ export async function createScene(model, models = {}) {
     ribbons = streamers(scene);
   const picks = [], clickTargets = [],
     parts = [],
-    updates = [];
+    updates = [boatView(scene)];
   const pickMaterial = new T.MeshBasicMaterial({ visible: false });
   const flames = fireEffects(scene);
   for (const b of model.solids) {

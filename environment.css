@@ -241,7 +241,7 @@ option {
 #measure {
   white-space: pre-line;
 }
-#ignite {
+#ignite, #recover {
   display: block;
   margin-top: 6px;
   padding: 5px 10px;
@@ -249,6 +249,9 @@ option {
   background: var(--gold);
   border-radius: 12px;
   font-weight: 650;
+}
+#recover:hover {
+  background: #ffe8bc;
 }
 #ignite:disabled {
   opacity: 0.62;
@@ -566,12 +569,72 @@ li {
   .camera {
     top: 65px;
   }
-  body:has(.wind-panel:not([hidden])) #reading {
+  body:has(.wind-panel:not([hidden])) #hud:not(.sailing) #reading {
     display: none;
   }
   .player button {
     height: 39px;
     width: 39px;
+  }
+}
+@media (max-width: 620px) and (min-height: 461px) {
+  .sailing .wind-panel {
+    top: auto;
+    bottom: 80px;
+    left: var(--edge);
+    width: auto;
+    padding: 10px 14px;
+    display: grid;
+    grid-template-columns: 102px 1fr;
+    gap: 5px 14px;
+    align-items: center;
+    max-height: 30dvh;
+  }
+  .sailing .dial-row {
+    grid-area: 1 / 1 / 6 / 2;
+    margin: 0;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sailing .reading {
+    flex-direction: row;
+    align-items: center;
+  }
+  .sailing .reading strong {
+    font-size: 15px;
+  }
+  .sailing :is(.wind-panel h1, .scale, #direction, #gust kbd) {
+    display: none;
+  }
+  .sailing .heading {
+    grid-area: 5 / 2;
+  }
+  .sailing .overlay-row {
+    grid-area: 5 / 2;
+    justify-self: end;
+    gap: 4px;
+    border: 0;
+    padding: 0;
+    margin: 0;
+  }
+  .sailing .overlay-row [data-icon] {
+    display: none;
+  }
+  .sailing #calm {
+    padding: 5px 8px;
+  }
+  .sailing :is(.gust-reading, #strength) {
+    margin: 0;
+  }
+  .sailing #gust {
+    height: 34px;
+    justify-content: center;
+  }
+  .sailing #legend {
+    grid-column: 1 / -1;
+  }
+  .sailing #status {
+    display: none;
   }
 }
 @media (max-height: 460px) {

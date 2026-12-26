@@ -89,12 +89,17 @@ function hints() {
 }
 let selectedFuel = null, selectedPoint;
 function setMode(id) {
+  const wasSailing = focus === 'Sailboat';
   selectedFuel = null;
   focus = id;
   $('focus').value = id;
   $('reading').hidden = !focus;
+  $('boatBearing').setAttribute('visibility', id === 'Sailboat' ? 'visible' : 'hidden');
+  $('recover').hidden = true;
   controls.enabled = !!focus;
   automaticView = false;
+  $('hud').classList.toggle('sailing', id === 'Sailboat');
+  if (wasSailing !== (id === 'Sailboat')) layout();
   $('hover').hidden = true;
   hints();
 }
@@ -109,7 +114,8 @@ function layout() {
   camera.fov = T.MathUtils.clamp(43 / camera.aspect, 43, 64);
   const panel = $('windPanel');
   const reserve = panel.hidden || innerWidth < 740 || $('hud').hidden ? 0 : panel.offsetWidth;
-  camera.setViewOffset(innerWidth, innerHeight, reserve * 0.49, 0, innerWidth, innerHeight);
+  const docked = focus === 'Sailboat' && innerWidth <= 620 && innerHeight > 460 && !panel.hidden && !$('hud').hidden;
+  camera.setViewOffset(innerWidth, innerHeight, reserve * 0.49, docked ? 48 : 0, innerWidth, innerHeight);
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight, false);
   if (automaticView) overview();
@@ -127,6 +133,12 @@ function overview() {
   camera.lookAt(-0.25, 1.1, 0.56);
 }
 function target() {
+  if (focus === 'Sailboat') {
+    const b = sim.boat;
+    const aim = b.center.clone();
+    aim.y += 0.38 + 1.32 * T.MathUtils.smoothstep(b.up.y, 0.05, 0.92);
+    return aim;
+  }
   if (focus === 'Grove') return grove;
   if (focus === 'Shrubs') return shrubs;
   if (focus === 'Trail') return trail;
@@ -141,9 +153,17 @@ function target() {
 }
 function select(id) {
   if (id === 'home') return overview();
+  if (id === 'Sailboat' && !sim.boat) {
+    sim.launchBoat();
+    if (innerWidth <= 620 && innerHeight > 460) {
+      $('windPanel').hidden = false;
+      $('panelSwitch').setAttribute('aria-expanded', 'true');
+    }
+  }
   setMode(id);
   if (!id) return;
   const offset = {
+    Sailboat: [5.55, 2.95, 5.55],
     Grove: [8.48, -1.16, -4.44],
     Shrubs: [-1.76, 0.29, -0.45],
     Trail: [0.18, 1.65, 1.16],
@@ -205,6 +225,18 @@ function updateCamera(dt) {
       .length()
       .toFixed(1);
     let readout = speed + ' m/s local wind';
+    if (focus === 'Sailboat') {
+      const b = sim.boat;
+      const heading = (Math.round(Math.atan2(-b.forward.x, b.forward.z) * 180 / Math.PI) + 360) % 360;
+      $('boatBearing').setAttribute('transform', 'rotate(' + heading + ' 68 68)');
+      $('recover').hidden = !b.capsized || !!b.recovery;
+      const state = b.recovery ? 'Righting boat' : b.capsized ? 'Capsized' :
+        b.grounded ? 'Aground' : b.speed < 0.1 ? 'Afloat' : 'Sailing';
+      readout = state + ' · ' + b.speed.toFixed(1) + ' m/s';
+      if (b.grounded && !b.capsized) readout += '\nBlow offshore and press G';
+      else if (!b.capsized) readout += '\nBow ' + heading + '° · ' +
+        (wind.speed ? 'Wind to ' + ((wind.bearing + 180) % 360) + '°' : 'Calm');
+    }
     if (focus === 'North Shore') {
       const wet = Math.round((sim.posts.reduce((sum, p) => sum + p.wetness, 0) * 100) / sim.posts.length);
       readout =
@@ -462,6 +494,7 @@ function reset() {
   sim.dispose();
   silence();
   sim = new Environment(Ammo, wind.speed, wind.bearing);
+  if (id === 'Sailboat') sim.launchBoat();
   for (const tree of sim.trees) tree.rig.bind(shoots.get(tree.id));
   sim.shrubs = shrubs;
   for (const shrub of shrubs) shrub.reset();
@@ -551,6 +584,10 @@ $('ignite').onclick = () => {
   setPlaying(true);
 };
 $('reset').onclick = reset;
+$('recover').onclick = () => {
+  if (sim.boat?.recover()) setPlaying(true);
+  else status('No clearance yet. Let the boat drift and try again.');
+};
 $('play').onclick = () => setPlaying(!playing);
 $('step').onclick = () => {
   setPlaying(false);
@@ -653,6 +690,7 @@ function frame(now) {
     $('height').value,
     camera.aspect,
     camera.view.offsetX,
+    camera.view.offsetY,
     canvas.width,
     canvas.height,
   ].join('/');
